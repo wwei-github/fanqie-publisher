@@ -5388,70 +5388,6 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
 #
 # 早先按 `.byte-select` 下拉去写，是错的（那是章节管理页的结构），
 # 在新建页一个都命中不了，于是报「找不到分卷下拉」。
-_EDITOR_VOLUME_TRIGGER_JS = r"""() => {
-    // 定位左上角那颗「《书名》 第N卷：xxx ▾」的触发元素。
-    //
-    // 2026-12 用户实测给出的关键线索：真正能点的是 **class="muye-link-text"**
-    // 的元素，但不确定是它的哪一层父节点在响应点击。所以策略是：
-    //   1. 找文本含「第N卷」且带 muye-link-text 类的最内层元素；
-    //   2. 从它开始**逐层向上**尝试点击（最多 5 层），每点一次就检查
-    //      分卷弹窗有没有出现；出现了就停。
-    //
-    // 为什么要逐层试：这类平台的「可点区域」常常是包着文字的容器，
-    // 而不是文字本身。猜某一层必然要来回试错，不如让浏览器当场试。
-    const isOpen = () => [...document.querySelectorAll(
-            '.arco-modal, .byte-modal, [role="dialog"]')]
-        .some(m => {
-            const t = (m.textContent || '').trim();
-            return t.includes('新建分卷') || t.startsWith('分卷');
-        });
-
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-    // 候选：优先 muye-link-text，其次任何含「第N卷」的最内层元素
-    const pick = () => {
-        const linkTexts = [...document.querySelectorAll('.muye-link-text')]
-            .filter(el => /第\s*[0-9一二三四五六七八九十百]+\s*卷/
-                .test((el.textContent || '').trim()));
-        if (linkTexts.length) {
-            linkTexts.sort((a, b) =>
-                (a.textContent || '').trim().length
-                - (b.textContent || '').trim().length);
-            return linkTexts[0];
-        }
-        const all = [...document.querySelectorAll('span, div, a, button')];
-        let best = null;
-        for (const el of all) {
-            const t = (el.textContent || '').trim();
-            if (!t || t.length > 120) continue;
-            if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
-            if (!best || t.length < best.t.length) best = {el: el, t: t};
-        }
-        return best ? best.el : null;
-    };
-
-    return (async () => {
-        const start = pick();
-        if (!start) return {found: false, tried: []};
-        const text = (start.textContent || '').trim();
-        const tried = [];
-        let el = start;
-        for (let depth = 0; depth < 5 && el; depth++) {
-            const tag = el.tagName.toLowerCase();
-            const cls = (el.className || '').toString().slice(0, 80);
-            tried.push('<'.concat(tag, '> .').concat(cls));
-            el.click();
-            await sleep(500);
-            if (isOpen()) {
-                return {found: true, text: text, clickedDepth: depth,
-                        clickedTag: tag, clickedCls: cls, tried: tried};
-            }
-            el = el.parentElement;
-        }
-        return {found: true, text: text, opened: false, tried: tried};
-    })();
-}"""
-
 _EDITOR_VOLUME_DIALOG_JS = r"""async (targetText) => {
     // 分卷弹窗：读选项 / 选中目标卷。
     const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -5550,35 +5486,161 @@ async def editor_current_volume(page) -> str:
         return ""
 
 
+# 在页面里探测「分卷」弹窗是否已打开，以及左上角分卷触发器的候选坐标点。
+#
+# 为什么改成取**坐标**而不是挑某一层元素去点（2026-12）：
+# 用户实测反馈「muye-link-text 能点到，但不确定是哪一层 DOM」，而我在
+# JS 里从文字层向上逐层 el.click() 试了 5 层全部无效。原因是合成事件
+# （dispatchEvent / el.click()）不受浏览器信任，React 这类框架或平台自己的
+# 交互拦截常常直接忽略它们。
+#
+# 正确做法是让 **Playwright 发真实鼠标事件**（page.mouse.click(x, y)，
+# 走 CDP，是受信任的原生事件）。但这时就不该由我猜"点哪一层"——
+# 直接把候选区域里的几个坐标点都试一遍，谁知道命中谁：
+#   · 卷名文字的中心
+#   · 分卷容器的中心
+#   · 容器里箭头/图标的位置（▾ 常常是独立元素，在文字右侧）
+# 这是"向下还是向上"都不需要回答的做法：坐标落下去，浏览器自己命中最近的可点祖先。
+_VOLUME_DIALOG_STATE_JS = r"""() => {
+    const dlg = [...document.querySelectorAll(
+        '.arco-modal, .byte-modal, [role="dialog"]')].find(m => {
+            const t = (m.textContent || '').trim();
+            return t.includes('新建分卷') || t.startsWith('分卷');
+        });
+    return {open: !!dlg};
+}"""
+
+_VOLUME_TRIGGER_POINTS_JS = r"""() => {
+    // 返回若干候选点击点（视口坐标，css px），按"最可能是触发器"排序。
+    const pts = [];
+    const addPt = (el, why) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return;
+        if (r.bottom < 0 || r.top > innerHeight) return;   // 不在视口内
+        pts.push({x: Math.round(r.left + r.width / 2),
+                  y: Math.round(r.top + r.height / 2),
+                  why: why,
+                  tag: el.tagName.toLowerCase(),
+                  cls: (el.className || '').toString().slice(0, 60),
+                  rect: [Math.round(r.x), Math.round(r.y),
+                         Math.round(r.width), Math.round(r.height)]});
+    };
+
+    // 含「第N卷」的文字元素（用户线索：.muye-link-text）
+    let textEl = [...document.querySelectorAll('.muye-link-text')]
+        .filter(el => /第\s*[0-9一二三四五六七八九十百]+\s*卷/
+            .test((el.textContent || '').trim()))
+        .sort((a, b) => (a.textContent || '').trim().length
+                      - (b.textContent || '').trim().length)[0];
+    if (!textEl) {
+        const all = [...document.querySelectorAll('span, div, a, button')];
+        let best = null;
+        for (const el of all) {
+            const t = (el.textContent || '').trim();
+            if (!t || t.length > 120) continue;
+            if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
+            if (!best || t.length < best.t.length) best = {el: el, t: t};
+        }
+        textEl = best ? best.el : null;
+    }
+
+    if (!textEl) return {found: false, points: []};
+    const volumeText = (textEl.textContent || '').trim();
+
+    const container = textEl.closest('.publish-maintain-volume')
+                   || textEl.closest('.publish-maintain')
+                   || textEl.parentElement;
+
+    // 1) 容器里的箭头/图标：在文字右侧单独点它（最常见）
+    if (container) {
+        for (const ic of container.querySelectorAll(
+                'svg, i, [class*="icon"], [class*="arrow"], [class*="caret"]')) {
+            const r = ic.getBoundingClientRect();
+            if (r.width >= 2 && r.height >= 2) {
+                addPt(ic, 'icon-in-container');
+                break;
+            }
+        }
+    }
+    // 2) 文字元素中心
+    addPt(textEl, 'text-el');
+    // 3) 容器中心
+    addPt(container, 'container');
+    // 4) 容器右侧（箭头常贴在右边缘，中心点可能落在文字上）
+    if (container) {
+        const r = container.getBoundingClientRect();
+        if (r.width > 20 && r.height > 10) {
+            pts.push({x: Math.round(r.right - 8),
+                      y: Math.round(r.top + r.height / 2),
+                      why: 'container-right-edge',
+                      tag: 'point', cls: '',
+                      rect: [Math.round(r.x), Math.round(r.y),
+                             Math.round(r.width), Math.round(r.height)]});
+        }
+    }
+    return {found: true, text: volumeText, points: pts};
+}"""
+
+
+async def _dialog_open(page) -> bool:
+    try:
+        st = await page.evaluate(_VOLUME_DIALOG_STATE_JS)
+        return bool(st.get("open"))
+    except Exception:
+        return False
+
+
 async def open_volume_dialog(page) -> tuple[bool, str]:
     """点左上角那颗分卷按钮，打开「分卷」弹窗。返回 (ok, 说明)。
 
-    _EDITOR_VOLUME_TRIGGER_JS 会**自己从文字层往上试点击**直到弹窗出现，
-    所以这里不需要再点一次——只要看它成没成功。
-
-    为什么不在 Python 侧用 locator 点：`text=` 是模糊匹配，页面上「第N卷」
-    可能出现多次（侧栏、提示文案里都有），locator.first 很容易点错元素。
-    在 evaluate 里拿着具体 DOM 节点逐层试，最贴近用户手动操作的过程。
+    做法（2026-12 用户实测后的第三版，前两版都错）：
+      · 第一版按 `.byte-select` 下拉找——那是章节管理页的结构，新建页没有；
+      · 第二版在 JS 里从文字层向上逐层 `el.click()`——**合成事件不受信任**，
+        React/平台交互直接忽略，五层全没反应（用户截图里的尝试链就是它）。
+      · 这一版：只**取坐标**，用 `page.mouse.click(x, y)` 发**真实鼠标事件**
+        （走 CDP，浏览器当真）。不再回答"该点哪一层"——把候选坐标挨个试，
+        浏览器自己把点击派发给最近的可点祖先。
     """
     try:
-        trig = await page.evaluate(_EDITOR_VOLUME_TRIGGER_JS)
+        info = await page.evaluate(_VOLUME_TRIGGER_POINTS_JS)
     except Exception as e:
-        return False, f"查找并点击分卷按钮失败：{e}"
+        return False, f"探测分卷按钮坐标失败：{e}"
 
-    if not trig.get("found"):
+    if not info.get("found"):
         return False, ("新建章节页上找不到带「第N卷」字样的元素。"
                        "请确认页面已完全加载（可以先手动打开该页看一眼）。")
 
-    tried = trig.get("tried") or []
-    if trig.get("opened") is False or not trig.get("clickedDepth", -1) >= 0:
-        return False, (f"找到了卷名文字「{(trig.get('text') or '')[:40]}」，"
-                       f"但从它开始向上试了 {len(tried)} 层都没弹出分卷对话框。"
-                       f"\n尝试过的层级：{' → '.join(tried[:6])}")
+    points = info.get("points") or []
+    if not points:
+        return False, (f"找到了卷名文字「{(info.get('text') or '')[:40]}」，"
+                       f"但没算出一个可点的坐标（元素可能在视口外或尺寸为 0）。")
 
-    logger.info(f"  点开分卷弹窗（点的是第 {trig.get('clickedDepth', 0)} 层，"
-                f"<{trig.get('clickedTag')}> .{trig.get('clickedCls')}）")
-    await page.wait_for_timeout(400)
-    return True, ""
+    tried = []
+    seen = set()
+    for pt in points:
+        key = (pt["x"], pt["y"])
+        if key in seen:
+            continue
+        seen.add(key)
+        label = f"{pt['why']}@({pt['x']},{pt['y']})"
+        tried.append(label)
+        try:
+            # 真实鼠标事件：受信任，React 一定会收到
+            await page.mouse.click(pt["x"], pt["y"])
+        except Exception as e:
+            logger.debug(f"  坐标点击 {label} 失败: {e}")
+            continue
+        await page.wait_for_timeout(600)
+        if await _dialog_open(page):
+            logger.info(f"  点开分卷弹窗（命中 {pt['why']} "
+                        f"<{pt['tag']}> .{pt['cls']}）")
+            return True, ""
+
+    return False, (f"找到了卷名文字「{(info.get('text') or '')[:40]}」，"
+                   f"但用真实鼠标点了 {len(tried)} 个候选位置都没弹出分卷对话框。"
+                   f"\n试过的位置：{'、'.join(tried)}"
+                   f"\n（请把这段发回，或运行 probe-editor 导出页面结构）")
 
 
 async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
@@ -7534,7 +7596,21 @@ async def cmd_probe_editor(book_id: str) -> int:
                 for d in info["dialogs"]:
                     logger.info(f"  {d}")
 
-            # 试着点开分卷弹窗读选项
+            # 算出真实鼠标点击的候选坐标（这一步最要紧：切卷靠的就是它）
+            try:
+                pts = await page.evaluate(_VOLUME_TRIGGER_POINTS_JS)
+                logger.info("")
+                logger.info("分卷触发器的候选点击点（真实鼠标点击用这些坐标）：")
+                for pt in (pts.get("points") or []):
+                    logger.info(
+                        f"  {pt['why']}: ({pt['x']}, {pt['y']}) "
+                        f"<{pt['tag']}> .{pt['cls']} rect={pt['rect']}")
+                if not pts.get("points"):
+                    logger.warning("  算不出任何候选坐标。")
+            except Exception as e:
+                logger.warning(f"  计算候选坐标失败：{e}")
+
+            # 试着真的点开分卷弹窗读选项
             ok, why = await open_volume_dialog(page)
             if ok:
                 opts = await volume_options_on_editor(page)
@@ -7542,7 +7618,7 @@ async def cmd_probe_editor(book_id: str) -> int:
             else:
                 logger.warning(f"点开分卷弹窗失败：{why}")
             logger.info("")
-            logger.info("请把上面这段完整输出发回，用来修正选择器。")
+            logger.info("请把上面这段完整输出发回，用来修正定位逻辑。")
             return 0
         finally:
             await close_browser_safely(browser)
