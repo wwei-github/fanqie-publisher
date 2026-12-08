@@ -1609,7 +1609,8 @@ def _platform_title_matches(platform_title, local_title: str) -> bool:
 
 
 def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
-                     book_id: str, *, verify_content: bool = False) -> dict:
+                     book_id: str, *, verify_content: bool = False,
+                     platform_volumes: list | None = None) -> dict:
     """算出一份「本地卷文件 ↔ 平台章节」的同步计划。**纯函数，不碰网络。**
 
     volumes: parse_volume_files 的输出 [{path, name, items}]
@@ -1660,14 +1661,24 @@ def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
         unchanged_file = (stamp is not None and prev_stamp is not None
                           and tuple(prev_stamp) == tuple(stamp))
 
-        # 该卷在平台上的章：优先按卷名匹配；拿不到卷名（单卷书）就用全部。
-        # 平台侧 volume_name 由 fetch_chapter_items 从 volume_list 注入。
+        # 该卷在平台上的章：按卷名匹配。
+        #
+        # **不能靠 items 里有没有 volume_name 来判断「平台是不是多卷」**：
+        # 空卷抓不到任何 item，于是 items 里一条带卷名的都没有——一本书刚建好
+        # 三个空卷时，这里会误判成单卷，把全文的章都当成「这一卷的」。必须用
+        # 调用方传进来的卷列表（fetch_volume_list 的结果）判断。
         pool = by_num
-        named = [it for it in (platform_items or [])
-                 if it.get("volume_name")]
-        if named:
+        vol_names = []
+        for pv in (platform_volumes or []):
+            vn = pv.get("volume_name") or pv.get("text") if isinstance(pv, dict) else str(pv)
+            if vn:
+                vol_names.append(vn)
+        if vol_names:
+            # 平台确实是多卷：只在这一卷里找。卷名匹配不上 → 该卷是空的/不存在，
+            # 本该算「全部新增」，但更要紧的是把这件事说出来（missing_in_platform）。
             in_vol = {chapter_title_num(it.get("title")): it
-                      for it in named if it.get("volume_name") == name}
+                      for it in (platform_items or [])
+                      if (it.get("volume_name") or "") == name}
             pool = {k: v for k, v in in_vol.items() if k is not None}
 
         new, changed, same, unknown = [], [], [], []
@@ -1705,6 +1716,9 @@ def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
             "name": name,
             "file": fp.name,
             "skipped": unchanged_file,
+            # 平台上到底有没有这个卷名的卷。空卷也算「有」（卷在、只是没章）。
+            # None = 调用方没给卷列表（单卷书或没抓到 volume_list），无从判断。
+            "exists_in_platform": (name in vol_names) if vol_names else None,
             "new": new, "changed": changed, "same": same, "unknown": unknown,
             "range": (min(nums), max(nums)) if nums else None,
         })
@@ -1719,9 +1733,12 @@ def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
         "same": sum(len(v["same"]) for v in out_volumes),
         "unknown": sum(len(v["unknown"]) for v in out_volumes),
         "online_only": len(online_only),
+        # 本地有、平台上没有同名卷的卷（需要先在平台建卷，工具建不了）
+        "missing_volume": sum(1 for v in out_volumes
+                              if v["exists_in_platform"] is False),
     }
     return {"volumes": out_volumes, "online_only": online_only,
-            "totals": totals}
+            "platform_volumes": vol_names, "totals": totals}
 
 
 def update_sync_ledger(ledger: dict, book_id: str, volumes: list,
@@ -6912,8 +6929,10 @@ async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
             await close_browser_safely(browser)
 
     ledger = load_sync_ledger()
-    plan = volume_sync_plan(volumes, items, ledger, book_id,
-                            verify_content=bool(getattr(args, "verify_content", False)))
+    plan = volume_sync_plan(
+        volumes, items, ledger, book_id,
+        verify_content=bool(getattr(args, "verify_content", False)),
+        platform_volumes=_vols)
 
     logger.info("")
     logger.info("=" * 56)
@@ -6927,6 +6946,15 @@ async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
             logger.info(f"{head}  —— 文件与上次同步时一致，整卷跳过")
             continue
         logger.info(head)
+        if v["exists_in_platform"] is False:
+            # 本地卷在平台上找不到同名卷。工具没有建卷能力，必须说清楚，
+            # 否则用户会以为「发上去就自动进这个卷了」——而新章只会追加到
+            # 全书末尾，可能落在别的卷里，甚至看起来像没发。
+            logger.warning(
+                f"    ⚠ 平台上没有叫「{v['name']}」的卷"
+                f"（平台现有：{'、'.join(plan.get('platform_volumes') or []) or '无'}）。"
+                f"工具不能建卷——请先在网页端建好这一卷，"
+                f"否则这些章会追加到全书末尾，落进别的卷。")
         for label, key in (("新增", "new"), ("待改写", "changed"),
                            ("未变", "same"), ("未比对", "unknown")):
             rows = v[key]

@@ -801,6 +801,13 @@ function VolumeSyncView({ plan }: { plan: VolumeSyncPlan }) {
               </span>
             ) : null}
           </div>
+          {v.existsInPlatform === false && (
+            <Alert
+              style={{ marginTop: 6 }}
+              type="error"
+              content={`平台上没有叫「${v.name}」的卷（平台现有：${plan.platformVolumes.join('、') || '无'}）。工具不能建卷——请先在网页端建好这一卷，否则这些章会追加到全书末尾、落进别的卷。`}
+            />
+          )}
           {!v.skipped && (
             <div style={{ fontSize: 13, color: 'var(--c-ink-soft)', paddingLeft: 12 }}>
               {v.new.length > 0 && (

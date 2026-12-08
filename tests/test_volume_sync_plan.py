@@ -137,11 +137,42 @@ vols2, _ = fu.parse_volume_files([vfile(tmp, "第二卷 逆流.md",
                                         "# 第1章 卷二的开端\n\n正文。\n")])
 pf4 = [plat("第1章 开端", volume_name="凡人歌"),
        plat("第1章 卷二的开端", volume_name="逆流")]
-plan8 = fu.volume_sync_plan(vols2, pf4, {}, BOOK)
+# 必须显式给卷列表：不能用「items 里有没有 volume_name」判断是不是多卷。
+# 空卷抓不到任何 item，那条判据会把多卷书误判成单卷（见下面空卷那组）。
+plan8 = fu.volume_sync_plan(
+    vols2, pf4, {}, BOOK,
+    platform_volumes=[{"volume_name": "凡人歌"}, {"volume_name": "逆流"}])
 v = plan8["volumes"][0]
 check("卷名匹配上了", v["name"] == "逆流", v["name"])
 check("标题相同 → 不待改写", len(v["changed"]) == 0, str(v["changed"]))
 check("不是新增", len(v["new"]) == 0, str(v["new"]))
+
+print("== 空卷：卷在平台上存在，但一个章都没有 ==")
+# 这是用户实地遇到的场景：网站上已经建好了卷，但里面没有内容。
+# 关键是不能因为「抓不到任何 item」就把多卷书当成单卷——空卷永远抓不到 item。
+vols_e, _ = fu.parse_volume_files([
+    vfile(tmp, "第九卷 空卷测试.md", "# 第501章 起始\n\n正文。\n")])
+plan_e = fu.volume_sync_plan(
+    vols_e, [], {}, BOOK,
+    platform_volumes=[{"volume_name": "空卷测试", "item_count": 0},
+                      {"volume_name": "另一个卷", "item_count": 5}])
+ve = plan_e["volumes"][0]
+check("空卷被认出「平台上存在」", ve["exists_in_platform"] is True, str(ve["exists_in_platform"]))
+check("章算新增", len(ve["new"]) == 1, str(len(ve["new"])))
+check("不算缺卷", plan_e["totals"]["missing_volume"] == 0,
+      str(plan_e["totals"]))
+
+print("== 平台上没有同名卷 → 明确报缺卷（工具不能建卷） ==")
+plan_m = fu.volume_sync_plan(
+    vols_e, [], {}, BOOK,
+    platform_volumes=[{"volume_name": "完全不相干的卷"}])
+vm = plan_m["volumes"][0]
+check("认出平台没有这个卷", vm["exists_in_platform"] is False,
+      str(vm["exists_in_platform"]))
+check("计入 missing_volume", plan_m["totals"]["missing_volume"] == 1,
+      str(plan_m["totals"]))
+check("列出平台现有卷名", plan_m["platform_volumes"] == ["完全不相干的卷"],
+      str(plan_m["platform_volumes"]))
 
 print("== 台账只记真的同步过的章 ==")
 ledger2 = {}

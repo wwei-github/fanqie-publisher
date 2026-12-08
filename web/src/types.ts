@@ -111,6 +111,8 @@ export interface SyncVolume {
   name: string;
   file: string;
   skipped: boolean;
+  /** 平台上是否有同名卷。null = 没拿到卷列表，无从判断 */
+  existsInPlatform: boolean | null;
   range: [number, number] | null;
   new: SyncChapter[];
   changed: SyncChapter[];
@@ -121,12 +123,16 @@ export interface SyncVolume {
 export interface VolumeSyncPlan {
   volumes: SyncVolume[];
   online_only: SyncChapter[];
+  /** 平台现有的卷名，用来告诉用户「现在有哪几卷」 */
+  platformVolumes: string[];
   totals: {
     new: number;
     changed: number;
     same: number;
     unknown: number;
     online_only: number;
+    /** 本地有、平台没有同名卷的卷数（工具不能建卷） */
+    missing_volume: number;
   };
 }
 

@@ -606,13 +606,15 @@ class Api:
 
         plan = fu.volume_sync_plan(
             volumes, items, fu.load_sync_ledger(), book_id,
-            verify_content=bool(verify_content))
+            verify_content=bool(verify_content), platform_volumes=_vols)
         # 前端只拿章号+标题，不拿 content（体积大且没意义）
         slim = {"volumes": [], "online_only": plan["online_only"],
+                "platformVolumes": plan.get("platform_volumes") or [],
                 "totals": plan["totals"]}
         for v in plan["volumes"]:
             slim["volumes"].append({
                 "name": v["name"], "file": v["file"], "skipped": v["skipped"],
+                "existsInPlatform": v["exists_in_platform"],
                 "range": v["range"],
                 "new": [{"num": e["num"], "title": e["title"]} for e in v["new"]],
                 "changed": [{"num": e["num"], "title": e["title"]}
