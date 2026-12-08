@@ -11,9 +11,12 @@ interface Props {
   booksLoading: boolean;
 
   dir: string;
+  onDirChange: (v: string) => void;
   onPickDir: () => void;
   onRescan: () => void;
   onOpenDir: () => void;
+  /** 当前路径像不像云盘同步目录（用来决定要不要显示提示） */
+  isCloudPath?: boolean;
 
   unique: boolean;
   onUniqueChange: (v: boolean) => void;
@@ -72,12 +75,18 @@ export function WorkspacePanel(p: Props) {
       </div>
 
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8 }}>
+        {/* 路径框必须可编辑：macOS 的「选择文件夹」对话框默认隐藏 ~/Library，
+            而 Google Drive / OneDrive 的同步目录就放在
+            ~/Library/CloudStorage/ 下面——点不进去，也就选不了。
+            允许直接粘贴路径是唯一不依赖系统对话框的出路。 */}
         <Input
           value={p.dir}
-          readOnly
           size="small"
           placeholder={vocab.pickDirMsg}
           style={{ flex: 1, minWidth: 0 }}
+          onChange={p.onDirChange}
+          onPressEnter={p.onRescan}
+          disabled={p.disabled}
         />
         <Button size="small" onClick={p.onPickDir} disabled={p.disabled}>
           选择文件夹
@@ -89,6 +98,14 @@ export function WorkspacePanel(p: Props) {
           <Button size="small" onClick={p.onOpenDir} disabled={p.disabled}>📂</Button>
         </Tooltip>
       </div>
+
+      {p.isCloudPath === false && p.dir && (
+        <div style={{ marginTop: 6, fontSize: 12, color: 'var(--c-ink-soft)' }}>
+          提示：Google Drive 等云盘的同步目录在 macOS 上位于
+          {' '}<code>~/Library/CloudStorage/</code>{' '}
+          下，系统的「选择文件夹」对话框默认进不去，可以直接把路径粘贴到上面。
+        </div>
+      )}
 
       <div style={{ display: 'flex', gap: 16, marginTop: 10, flexWrap: 'wrap' }}>
         <Checkbox

@@ -50,8 +50,8 @@ export const bridge = {
   saveConfig: (patch: Record<string, unknown>) =>
     call<{ ok: boolean }>('save_config', patch),
 
-  pickDirectory: () =>
-    call<{ ok: boolean; path: string; error?: string }>('pick_directory'),
+  pickDirectory: (initial = '') =>
+    call<{ ok: boolean; path: string; error?: string }>('pick_directory', initial),
   exportLog: () =>
     call<{ ok: boolean; path?: string; error?: string }>('export_log'),
 

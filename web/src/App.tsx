@@ -176,7 +176,7 @@ export function App() {
   }, []);
 
   const pickDir = useCallback(async () => {
-    const r = await bridge.pickDirectory();
+    const r = await bridge.pickDirectory(dir);
     if (!r.ok || !r.path) return;
     setDir(r.path);
     await bridge.saveConfig({ chapters_dir: r.path });
@@ -584,6 +584,8 @@ export function App() {
             }}
             booksLoading={booksLoading}
             dir={dir}
+            onDirChange={setDir}
+            isCloudPath={/\/Library\/CloudStorage\/|\/Google Drive\//.test(dir)}
             onPickDir={() => void pickDir()}
             onRescan={() => void scanDir()}
             onOpenDir={() => Message.info('请在「选择文件夹」对话框里定位目录。')}

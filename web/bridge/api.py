@@ -435,17 +435,34 @@ class Api:
 
     # ---- 目录/文件对话框 -------------------------------------------------
 
-    def pick_directory(self):
+    def pick_directory(self, initial: str = ""):
         """原生目录选择器。
 
         只能从主线程调——pywebview 的对话框绑定在 window 上，而从工作线程
         直接开会在部分后端上卡死。前端把整条调用放在 await 里，pywebview
         自己会派回 UI 线程处理。
+
+        initial: 从这个目录开始浏览。
+
+        为什么需要它：macOS 的「选择文件夹」对话框默认**隐藏 ~/Library**，
+        而 Google Drive / OneDrive 的同步目录就在 ~/Library/CloudStorage/
+        下面。用户在对话框里根本进不去那个目录，于是「选不了 Drive」。
+        从当前路径起步至少能让已经填过路径的人就近切换；完全没填过的人
+        则要靠界面上的路径框直接粘贴（那里现在可编辑）。
         """
         if not self._window:
             return {"ok": False, "path": ""}
         import webview  # 延迟导入：测试环境不装 pywebview 也能 import 本模块
+        kw = {"allow_multiple": False}
+        init = (initial or "").strip()
+        if init and Path(init).is_dir():
+            kw["directory"] = init
         try:
+            res = self._window.create_file_dialog(
+                webview.FileDialog.FOLDER, **kw)
+        except TypeError:
+            # 某些 pywebview/GUI 后端不接受 directory 参数——退一步再试，
+            # 不要因为一个可选参数就让整个选择器用不了。
             res = self._window.create_file_dialog(
                 webview.FileDialog.FOLDER, allow_multiple=False)
         except Exception as e:
