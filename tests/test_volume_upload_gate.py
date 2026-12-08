@@ -1,0 +1,125 @@
+# -*- coding: utf-8 -*-
+"""卷模式上传前必须核对卷名，缺卷就停。
+
+## 为什么需要这条守卫（真实事故）
+
+2026-12 用户实测：本地三卷（青萍起微末 / 百道炼长生 / 孤城祭山河）依次上传，
+**结果三卷的章全部进了平台的第一卷**。
+
+根因不是解析错了（解析出 123 章是对的），而是**上传路径从未核对卷名**：
+核对只做在「核对卷同步」那个只读按钮里，用户不点就直接发了。而平台的新建章
+只能追加到全书末尾——三批依次发，全堆在同一处。
+
+这条测试钉住：
+  1) 平台缺卷 → 必须返回错误，而不是放行；
+  2) 平台卷齐了 → 放行；
+  3) 单卷书（拿不到卷列表）→ 放行，别把没有「卷」概念的书也拦死；
+  4) **读不到平台数据时不放行**——拿不到卷列表就当成「卷都在」等于把护栏
+     关掉了，那会重演同一场事故。
+
+运行:  python tests/test_volume_upload_gate.py
+"""
+import asyncio
+import sys
+import tempfile
+from pathlib import Path
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "web" / "bridge"))
+
+import api as bridge  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  PASS  {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+d = Path(tempfile.mkdtemp())
+(d / "第一卷 青萍起微末.md").write_text("# 第1章 一\n\n正文\n", encoding="utf-8")
+(d / "第二卷 百道炼长生.md").write_text("# 第2章 二\n\n正文\n", encoding="utf-8")
+(d / "第三卷 孤城祭山河.md").write_text("# 第3章 三\n\n正文\n", encoding="utf-8")
+
+PARAMS = {"volume_files": True, "directory": str(d)}
+
+
+def run_with(vols, items=None):
+    a = bridge.Api()
+
+    async def fake_fetch(book_id):
+        return (items if items is not None else []), None, vols
+
+    a._fetch_platform_items = fake_fetch
+    return asyncio.run(a._preflight_volumes("b1", PARAMS))
+
+
+print("== 三卷都在平台 → 放行 ==")
+r = run_with([{"volume_name": n} for n in ("青萍起微末", "百道炼长生", "孤城祭山河")])
+check("放行", r is None, str(r)[:80])
+
+print("== 平台只有第一卷（正是那次事故）→ 必须拦下 ==")
+r = run_with([{"volume_name": "青萍起微末"}])
+check("拦下", r is not None and r.get("ok") is False, str(r)[:60])
+if r:
+    check("列出缺少的卷", set(r.get("missingVolumes") or [])
+          == {"百道炼长生", "孤城祭山河"}, str(r.get("missingVolumes")))
+    check("列出平台现有卷", r.get("platformVolumes") == ["青萍起微末"],
+          str(r.get("platformVolumes")))
+    check("说明会落进别的卷", "落进" in r["error"] or "末尾" in r["error"],
+          r["error"][:60])
+
+print("== 卷名差一个字也算缺卷（不做模糊匹配） ==")
+r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生"},
+              {"volume_name": "孤城祭山河 "}])
+check("尾随空格导致不匹配 → 拦下", r is not None, "不该放行")
+
+print("== 单卷书（平台没有卷列表）→ 放行 ==")
+r = run_with([])
+check("放行", r is None, str(r)[:80])
+
+print("== 读不到平台数据 → 不能当成「卷都在」 ==")
+a = bridge.Api()
+
+async def none_fetch(book_id):
+    return None, None, None
+
+a._fetch_platform_items = none_fetch
+r = asyncio.run(a._preflight_volumes("b1", PARAMS))
+check("拦下", r is not None and r.get("ok") is False, str(r)[:60])
+if r:
+    check("说明原因", "无法读取平台卷列表" in r["error"], r["error"][:60])
+
+print("== 非卷模式根本不会走进这道门（由 _run_creation 的 if 守着） ==")
+src_guard = (ROOT / "web" / "bridge" / "api.py").read_text(encoding="utf-8")
+check("门被 `if params.get(\"volume_files\")` 包住",
+      'if params.get("volume_files"):\n            bad = await self._preflight_volumes'
+      in src_guard)
+
+print("== 源码级：上传路径必须调用这道门 ==")
+src = (ROOT / "web" / "bridge" / "api.py").read_text(encoding="utf-8")
+check("_run_creation 里调用了 _preflight_volumes",
+      "await self._preflight_volumes(book_id, params)" in src)
+check("门在 run_creation_batch 之前",
+      src.find("_preflight_volumes(book_id, params)")
+      < src.find("await fu.run_creation_batch("),
+      "门必须挡在真正写平台之前")
+
+print()
+if FAIL:
+    print(f"FAILED {FAIL}")
+    sys.exit(1)
+print(f"全部通过（{PASS} 断言）")

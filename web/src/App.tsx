@@ -374,6 +374,14 @@ export function App() {
       } else {
         Message.success(summary);
       }
+    } else if (res.ok === false && res.error) {
+      // 上传前的校验失败（例如「平台上缺少这些卷」）会以 ok:false 返回，
+      // 没有 success 字段。必须显式弹出来：这类拦截是**防止章节落到错误的卷**，
+      // 悄悄吞掉的话用户只会看到任务闪一下就没了，然后以为发完了。
+      Modal.error({
+        title: '未能开始上传',
+        content: <div style={{ whiteSpace: 'pre-wrap' }}>{res.error}</div>,
+      });
     }
     setRunning(false);
     setBusy(false);

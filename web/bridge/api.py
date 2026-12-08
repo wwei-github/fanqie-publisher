@@ -1210,6 +1210,95 @@ class Api:
 
         return list(parsed), None
 
+    async def _preflight_volumes(self, book_id: str, params: dict):
+        """上传前的卷名核对。返回 None = 可以继续；返回 dict = 必须中止的结论。
+
+        为什么必须在上传路径里做（而不只是那个只读的核对按钮）：
+        平台新建章**只能追加到全书末尾**。本地若按「第一卷 / 第二卷 / 第三卷」
+        拆成三批依次发，而平台三卷都还空着，那么三批都会落进同一处——
+        2026-12 用户实测：三卷全进了第一卷。
+
+        工具没有建卷能力，唯一负责任的做法是**缺卷就停**，并把平台现有的
+        卷名和本地卷名列出来，让用户先去网页端把卷建好。
+        """
+        try:
+            d = Path(params.get("directory") or "")
+            files = fu.get_md_files(d)
+            volumes, _probs = fu.parse_volume_files(files)
+        except Exception as e:
+            return {"ok": False, "error": f"读取卷文件失败：{e}"}
+        if not volumes:
+            return None      # 没解析出卷，交给后面的常规校验去报错
+
+        items, _sig, vols = await self._fetch_platform_items(book_id)
+        if items is None:
+            # 拉不到平台数据时**不能当成「卷都在」放行**——那等于关掉了
+            # 唯一的卷名护栏。但也不该让一次网络抖动卡死整个上传：
+            # 交给用户决定，默认中止。
+            return {"ok": False,
+                    "error": "无法读取平台卷列表，为避免章节落到错误的卷，已中止。"
+                             "请检查登录状态后重试。"}
+
+        plat_names = []
+        for v in (vols or []):
+            n = v.get("volume_name") or v.get("text") if isinstance(v, dict) else str(v)
+            if n:
+                plat_names.append(str(n))
+
+        local_names = [v["name"] for v in volumes]
+        missing = [n for n in local_names if n not in plat_names]
+
+        # 平台是单卷书（拿不到卷列表）时不拦：没有「卷」这个概念可对。
+        if not plat_names:
+            return None
+
+        if missing:
+            return {
+                "ok": False,
+                "error": (
+                    f"平台上缺少这些卷：{'、'.join(missing)}。\n"
+                    f"平台现有卷：{'、'.join(plat_names)}\n\n"
+                    f"新建章节只能追加到全书末尾，不能指定卷。"
+                    f"若就这样发，这些卷的章会全部落进别的卷"
+                    f"（用户实测过三卷全进第一卷）。\n"
+                    f"请先在网页端把上面缺的卷建好，再重新上传。"),
+                "missingVolumes": missing,
+                "platformVolumes": plat_names,
+            }
+
+        # 本地卷比平台多时（顺序对不上也算）也提示：一批一批发时，
+        # 「第几批」与「平台上第几卷」必须能对上。
+        if len(local_names) > len(plat_names):
+            return {
+                "ok": False,
+                "error": (
+                    f"本地有 {len(local_names)} 卷，平台上只有 {len(plat_names)} 卷。"
+                    f"继续发会让多出来的卷落进末尾。请先在网页端补齐卷。"),
+                "platformVolumes": plat_names,
+            }
+        return None
+
+    async def _fetch_platform_items(self, book_id: str):
+        """取平台章节与卷列表。失败返回 (None, None, None)，不抛。"""
+        if not fu.AUTH_FILE.exists():
+            return None, None, None
+        try:
+            async with fu.async_playwright() as p:
+                browser, context = await fu.create_context(p, headless=True)
+                page = await context.new_page()
+                try:
+                    url = fu.CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
+                    if not await fu.goto_with_login_retry(page, url):
+                        return None, None, None
+                    items, sig, vols = await fu.fetch_chapter_items(page, book_id)
+                    await fu.save_auth(context)
+                    return items, sig, vols
+                finally:
+                    await fu.close_browser_safely(browser)
+        except Exception as e:
+            fu.logger.warning(f"读取平台卷列表失败: {e}")
+            return None, None, None
+
     async def _run_creation(self, params):
         mode = params.get("mode")  # schedule | publish | draft
         book_id = params.get("bookId")
@@ -1218,6 +1307,20 @@ class Api:
             return {"ok": False, "error": err}
         if not parsed:
             return {"ok": False, "error": "没有要上传的章节"}
+
+        # 卷模式：**上传前必须先确认平台上存在同名卷**。
+        #
+        # 2026-12 用户实测踩到：三卷全都传进了第一卷。原因是平台新建章只能
+        # 追加到全书末尾，而代码从未在上传路径上核对过卷名——核对只做在
+        # 「核对卷同步」那个只读按钮里，用户不点就直接发了。
+        #
+        # 建卷是工具做不到的事（仓库里没有任何建卷代码），所以这里只能在
+        # 缺卷时**硬性拦住**，并把平台现有的卷名列清楚。宁可让用户先去建卷，
+        # 也不能让整卷悄悄落进别的卷——那是发完就改不回来的。
+        if params.get("volume_files"):
+            bad = await self._preflight_volumes(book_id, params)
+            if bad:
+                return bad
 
         schedule = None
         if mode == "schedule":
