@@ -17,6 +17,8 @@ build/
 *.egg-info/
 venv/
 .venv/
+# 浏览器内核（约 100MB，run_web.sh 会在缺内核时自动装到这里）
+.playwright-browsers/
 
 # Project
 config.json
