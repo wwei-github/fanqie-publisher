@@ -128,6 +128,35 @@ check("门被 `if params.get(\"volume_files\")` 包住",
       'if params.get("volume_files"):\n            bad = await self._preflight_volumes'
       in src_guard)
 
+print("== 建章之前必须先切到目标卷（2026-12 事故的根因） ==")
+# 平台新建章节页**没有卷选择器**，新章进的是「章节管理页当前选中的卷」。
+# 用户实测：平台建了两卷，上传第二卷的章，结果全进了第一卷（默认卷）。
+# 所以必须在建章之前把平台切过去；切不过去就中止，别建到错误的地方。
+_src = (ROOT / "fanqie_upload.py").read_text(encoding="utf-8")
+check("有 prepare_target_volume",
+      "async def prepare_target_volume(" in _src)
+check("批次在建章前调用它",
+      _src.find("prepare_target_volume(page, book_id, target_volume)")
+      < _src.find("for i in range(total):"),
+      "切卷必须在主循环（建章）之前")
+check("切卷失败会中止而不是继续",
+      "无法切到目标卷" in _src)
+check("切换后会再确认一次当前卷",
+      "切换后平台仍在卷" in _src)
+
+print("== 执行时只解析选中的那一卷 ==")
+a3 = bridge.Api()
+r3, err3 = a3._parse_for_run({"directory": str(d), "volume_files": True,
+                              "targetVolume": "百道炼长生"})
+check("只拿到该卷的章", r3 is not None and len(r3) == 1, str(len(r3 or [])))
+r4, err4 = a3._parse_for_run({"directory": str(d), "volume_files": True,
+                              "targetVolume": "不存在的卷"})
+check("卷名不存在时明确报错", r4 is None and "没有叫" in (err4 or ""),
+      str(err4)[:60])
+r5, _ = a3._parse_for_run({"directory": str(d), "volume_files": True})
+check("不指定卷时拿全部（兼容单卷用法）", r5 is not None and len(r5) == 3,
+      str(len(r5 or [])))
+
 print("== 源码级：上传路径必须调用这道门 ==")
 src = (ROOT / "web" / "bridge" / "api.py").read_text(encoding="utf-8")
 check("_run_creation 里调用了 _preflight_volumes",

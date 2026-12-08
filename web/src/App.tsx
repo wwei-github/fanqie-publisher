@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Button, Progress, Tabs, Tooltip, Message, Modal, Alert,
+  Button, Progress, Tabs, Tooltip, Message, Modal, Alert, Select,
 } from '@arco-design/web-react';
 import { bridge } from './api';
 import { AccountBar } from './components/AccountBar';
@@ -59,6 +59,10 @@ export function App() {
   const [volumes, setVolumes] = useState<string[]>([]);
   const [allVolumes, setAllVolumes] = useState(false);
   const [volume, setVolume] = useState('');
+  // 卷模式下「这一批发哪一卷」。与上面的 volume（修改类模式的平台卷筛选）
+  // 分开：那个是从平台拉的卷名（带「第N卷：」前缀），这个来自本地卷文件
+  // 解析出的规范卷名，两边语义不同，混用会又一次对不上名字。
+  const [selectedVolume, setSelectedVolume] = useState('');
 
   const [reschedFilterOn, setReschedFilterOn] = useState(false);
   const [reschedFilterOp, setReschedFilterOp] = useState('≥');
@@ -251,6 +255,11 @@ export function App() {
       Message.warning(vocab.pickDirMsg);
       return;
     }
+    if (mode === 'volume' && !selectedVolume) {
+      Message.warning('请先在「这一批发哪一卷」里选择要上传的卷——'
+        + '不选的话卷归属不可控，会全部落进平台的默认卷。');
+      return;
+    }
 
     const count = scan?.rows.length ?? 0;
     const modeLabel = state.modeLabels[mode] ?? mode;
@@ -294,6 +303,12 @@ export function App() {
     const params: Record<string, unknown> = {
       mode, bookId, headless, useAi, ...filter,
     };
+    // 卷模式：必须明确告诉后端「这批章进哪一卷」。平台新建页没有卷选择器，
+    // 新章进的是平台当前选中的卷——后端会在建章之前把平台切过去。
+    // 不传的话整卷会落进默认的第一卷（2026-12 实测事故）。
+    if (mode === 'volume') {
+      params.targetVolume = selectedVolume || '';
+    }
     if (mode === 'schedule') params.schedule = schedulePreview?.slots ?? [];
     if (mode === 'edit' || mode === 'reschedule') {
       params.platformChapters = platformChapters;
@@ -697,6 +712,35 @@ export function App() {
               {scan.problems?.map((p, i) => (
                 <Alert key={i} style={{ marginTop: 6 }} type="warning" content={p} />
               ))}
+            </div>
+          )}
+
+          {mode === 'volume' && (
+            <div className="card" style={{ marginTop: 12 }}>
+              <div className="card-title">这一批发哪一卷</div>
+              <Select
+                style={{ width: '100%' }}
+                placeholder="请选择要上传的卷（必选）"
+                value={selectedVolume || undefined}
+                onChange={(v) => setSelectedVolume(String(v))}
+                disabled={busy || running}
+                options={(scan?.volumes ?? []).map((v) => ({
+                  label: `卷「${v.name}」 ${v.count} 章`,
+                  value: v.name,
+                }))}
+              />
+              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--c-ink-soft)' }}>
+                番茄的新建章节页没有卷选择器——新章进的是平台上<b>当前选中的那一卷</b>。
+                所以工具会先切到这一卷，再开始建章。卷名必须与平台上完全一致，
+                否则会在开始前就拦下。
+              </div>
+              {!selectedVolume && (scan?.volumes?.length ?? 0) > 0 && (
+                <Alert
+                  style={{ marginTop: 8 }}
+                  type="warning"
+                  content="未选择卷：不选的话整批会按「全体章节」发出去，卷归属不可控。请先选一卷。"
+                />
+              )}
             </div>
           )}
 

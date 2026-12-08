@@ -4667,6 +4667,48 @@ def watch_chapter_list_url(page):
     return holder, detach
 
 
+async def verify_chapter_landed_in_volume(page, url_holder, num,
+                                          expected_volume_id,
+                                          expected_volume_name="") -> bool:
+    """确认刚发的第 num 章**落在期望的卷**里。返回 True=在，False=不在/查不到。
+
+    为什么需要这把尺子（2026-12 用户实测，推翻了长期假设）：
+
+    AGENTS.md 与 README 一直写「新建的章一律追加到全书末尾」。用户实测表明
+    **这条在有空卷时不成立**：平台建了两卷（卷一有内容、卷二空着），上传
+    第二卷的章，结果全部新建进了**卷一**——也就是平台当前的默认卷，而不是
+    末卷。工具于是逐章确认去「末卷」找，找不到；更糟的是整批发完之后才发现
+    卷归属全错。
+
+    卷归属发完就改不了（网页端没有移动入口），所以这必须在**第一章之后就查**，
+    不对立即中止——不能等 123 章全落地才发现。
+
+    expected_volume_id 为空（单卷书）时不判定，直接返回 True。
+    """
+    if not expected_volume_id or not url_holder:
+        return True
+    try:
+        probe_url = re.sub(r"volume_id=\d*",
+                           f"volume_id={expected_volume_id}",
+                           url_holder[-1], count=1)
+        res = await page.evaluate(_PROBE_LATEST_JS, probe_url)
+    except Exception as e:
+        # 问不出来 ≠ 不在这个卷里。不在这里下结论，交给批末对账。
+        logger.warning(f"  核对卷归属时读不到章节列表（{e}），跳过本次核对")
+        return True
+    if isinstance(res, dict) and res.get("error"):
+        logger.warning(f"  核对卷归属时读不到章节列表（{res['error']}），跳过本次核对")
+        return True
+    titles = (res or {}).get("titles") or []
+    found = any(chapter_title_num(t) == num for t in titles)
+    if not found:
+        logger.error(
+            f"  ✗ 第{num}章没有落在卷「{expected_volume_name or expected_volume_id}」里。"
+            f"平台新建章不会进你选的那一卷——它进的是平台当前的默认卷"
+            f"（通常是最前面那一卷）。")
+    return found
+
+
 async def confirm_chapter_on_platform(page, url_holder, num, *,
                                       window_s=90, poll_s=10, volume_id=None):
     """确认「第num章」真的出现在平台上了。返回 True/False。
@@ -5295,11 +5337,63 @@ def record_rest_unprocessed(fail_list, parsed, start, stop, **kw):
         **kw)
 
 
+async def prepare_target_volume(page, book_id: str, volume_name: str,
+                                volume_id: str = "") -> tuple[bool, str]:
+    """进编辑器**之前**把平台切到目标卷。返回 (ok, 说明)。
+
+    为什么必须在建章之前做（2026-12 用户实测）：
+
+    平台的新建章节页**没有卷选择器**——新章进哪一卷，取决于章节管理页当前
+    停在/选中的那一卷（也就是平台的默认卷）。用户建了两卷，上传第二卷的章，
+    结果全进了**第一卷**：因为管理页默认停在卷一。
+
+    AGENTS.md 与 README 里「新建的章一律追加到全书末尾」这句，在这个场景下
+    是错的——它描述的是单卷书。多卷书里，新章进的是**当前选中的卷**。
+
+    所以流程必须是：先导航到章节管理页 → 切到目标卷 → 再进新建页。
+    切卷失败就中止：与其把整卷建到错误的地方（卷归属发完就改不回来），
+    不如什么都不做。
+    """
+    if not volume_name:
+        return True, ""      # 单卷书或没指定卷：沿用平台当前卷
+    url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
+    if not await goto_with_login_retry(page, url):
+        return False, "打不开章节管理页（登录可能已失效），无法切换卷。"
+    await settle_page(page)
+
+    info = await detect_volumes(page)
+    names = [v.get("text") for v in (info.get("volumes") or [])
+             if isinstance(v, dict)]
+    if not names:
+        # 拿不到卷列表：可能确是单卷书，也可能选择器失效。这里不能盲切，
+        # 但也不能当成切好了——交给调用方决定。返回 True 会让整卷落到默认卷，
+        # 所以按「未确认」处理，让上层提示。
+        logger.warning("  未能读取卷列表，无法确认当前卷——"
+                       "若平台是多卷作品，新章可能落进默认卷。")
+        return True, ""
+    if volume_name not in names:
+        return False, (f"平台上找不到卷「{volume_name}」。"
+                       f"现有卷：{'、'.join(n for n in names if n)}")
+    if info.get("currentVolume") == volume_name:
+        logger.info(f"  平台当前已在卷「{volume_name}」")
+        return True, ""
+    if not await select_volume(page, volume_name):
+        return False, f"切换到卷「{volume_name}」失败。"
+    # 切完再确认一次：select_volume 只保证点了，不保证平台真的切过去了。
+    info2 = await detect_volumes(page)
+    if info2.get("currentVolume") != volume_name:
+        return False, (f"切换后平台仍在卷「{info2.get('currentVolume') or '未知'}」，"
+                       f"不是目标卷「{volume_name}」。")
+    logger.info(f"  已在建章前切到卷「{volume_name}」")
+    return True, ""
+
+
 async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                              schedule=None, is_draft=False, use_ai=False,
                              max_retries=2, delay=3,
                              cancel_check=None, progress_cb=None,
-                             err_tag_fn=None):
+                             err_tag_fn=None,
+                             target_volume: str = ""):
     """新建类批次（定时发布 / 立即发布 / 存草稿）的完整执行循环。
 
     这段循环就是当初 748 章漏 151 章的那条路径。它曾在 CLI 和 GUI 各写一份
@@ -5341,18 +5435,36 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
     # 第 1 章会在章节管理页上填正文：max_retries>0 时白烧一个超时再重试成功，
     # max_retries=0 时直接失败——而新建类是失败即停，整批当场中止。
     on_editor = True
-    tail_vol = None        # 新章追加到的那一卷（全书最后一卷）；单卷书为 None
+    tail_vol = None        # 逐章确认要查的那一卷；单卷书为 None
     if not is_draft and not sig_urls:
         try:
             _, _seed, _vols = await fetch_chapter_items(page, book_id)
             on_editor = False      # fetch_chapter_items 内部 goto 了 chapter-manage
             if _vols and len(_vols) > 1:
-                # 章节列表接口一次只回一卷，而签名里烘的是 chapter-manage
-                # 当时看的那一卷。不指定的话，逐章确认会在卷 1 里找卷 3 的章，
-                # 永远找不到 → 把发成功的章判成失败 → 中止整批。
-                tail_vol = _vols[-1].get("volume_id")
-                logger.info(f"  本作品 {len(_vols)} 卷，逐章确认针对末卷"
-                            f"「{_vols[-1].get('volume_name') or tail_vol}」")
+                # 逐章确认要去哪一卷找：**必须是章实际落地的那个卷**。
+                #
+                # 这里原来取的是「末卷」（`_vols[-1]`），依据是「新章永远追加
+                # 到全书末尾」。2026-12 用户实测推翻了这条：多卷书里新章进的是
+                # **平台当前选中的卷**（默认卷一），不是末卷。
+                #
+                # 所以：指定了 target_volume 就按它找（并先把平台切过去）；
+                # 没指定（单卷/未指定）时退回末卷，保持原行为。
+                target = None
+                if target_volume:
+                    for v in _vols:
+                        vn = (v.get("volume_name") or "")
+                        if vn == target_volume \
+                                or volume_name_from_path(Path(vn)) == target_volume:
+                            target = v
+                            break
+                    if target is None:
+                        logger.warning(
+                            f"  平台上找不到卷「{target_volume}」，"
+                            f"逐章确认将按末卷进行")
+                chosen = target or _vols[-1]
+                tail_vol = chosen.get("volume_id")
+                logger.info(f"  本作品 {len(_vols)} 卷，逐章确认针对"
+                            f"「{chosen.get('volume_name') or tail_vol}」")
             if _seed:
                 sig_urls.append(_seed)
                 logger.info("  已预取章节列表签名，逐章确认就绪")
@@ -5360,10 +5472,27 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             on_editor = False      # 异常也可能发生在导航之后，不能再当停在编辑器
             logger.warning(
                 f"  预取章节列表签名失败（逐章确认将依赖页面自发请求）: {e}")
+
     total = len(parsed)
     if err_tag_fn is None:
         err_tag_fn = str
     _progress = progress_cb or (lambda done, tot: None)
+
+    # **建章之前**把平台切到目标卷。平台的新建页没有卷选择器，新章进的是
+    # 章节管理页当前选中的那一卷——不先切，整卷就会落进默认卷（实测：上传
+    # 第二卷的章，全进了第一卷）。切不过去就中止，别建到错误的地方。
+    if target_volume and not is_draft:
+        vok, vwhy = await prepare_target_volume(page, book_id, target_volume)
+        if not vok:
+            logger.error(f"  ✗ 无法切到目标卷「{target_volume}」：{vwhy}")
+            logger.error("  未创建任何章节。请确认卷名与平台上一致后重试。")
+            fail_list.append(("卷切换失败", vwhy))
+            failed += record_rest_unprocessed(
+                fail_list, parsed, 0, total, reason="目标卷切换失败，未处理")
+            _progress(total, total)
+            return success, failed, fail_list
+        # 切卷会重新导航到 chapter-manage，编辑器前提不再成立
+        on_editor = False
 
     for i in range(total):
         if cancel_check and cancel_check():

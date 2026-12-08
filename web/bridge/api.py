@@ -1184,6 +1184,14 @@ class Api:
             # 与 scan_chapters 的卷模式同一条路：每个文件拆成一整卷的多章，
             # 保持 files/parsed 对齐（同一卷的章共享同一个路径）。
             vols, _probs = fu.parse_volume_files(files)
+            target = str(opts.get("targetVolume") or "")
+            if target:
+                # **只发选中的那一卷**。新建章进的是平台当前选中的卷，
+                # 混着发别的卷的章会把它们一起塞进那个卷——卷归属发完就改不回来。
+                vols = [v for v in vols if v["name"] == target]
+                if not vols:
+                    return None, (f"本地卷文件里没有叫「{target}」的卷。"
+                                  f"可用：{'、'.join(x['name'] for x in fu.parse_volume_files(files)[0])}")
             flat_files, flat_parsed = [], []
             for v in vols:
                 for item in v["items"]:
@@ -1374,6 +1382,10 @@ class Api:
                     cancel_check=self._cancel.is_set,
                     progress_cb=progress_cb,
                     err_tag_fn=lambda i: f"web_{i}",
+                    # 卷模式：告诉批次「这批章该进哪一卷」。批次会在建章**之前**
+                    # 把平台切到这一卷——新建章进的是平台当前选中的卷，不先切
+                    # 就会全落进默认的第一卷（2026-12 实测）。
+                    target_volume=str(params.get("targetVolume") or ""),
                 )
                 await fu.save_auth(context)
                 return {
