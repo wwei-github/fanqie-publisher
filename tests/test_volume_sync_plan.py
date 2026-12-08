@@ -164,6 +164,31 @@ ok = fu.save_sync_ledger(ledger3, tmp / ".ledger_test.json")
 check("保存成功", ok)
 check("读回一致", fu.load_sync_ledger(tmp / ".ledger_test.json") == ledger3)
 
+print("== 执行路径必须接收 volume_files（否则整卷会被当成一章发出去） ==")
+# 这是实际踩到过的 bug：预览传了 volume_files，但前端启动上传时漏传，
+# 于是执行时 _parse_for_run 按「一文件一章」解析——预览显示 100 章，
+# 实际只发 1 章，正文还是整卷混在一起的。必须从两头守住。
+import sys as _sys
+_sys.path.insert(0, str(ROOT / "web" / "bridge"))
+import api as _bridge  # noqa: E402
+
+_d = Path(tempfile.mkdtemp())
+_vf = _d / "第一卷 凡人歌.md"
+_vf.write_text("# 第1章 甲\n\n正文一。\n\n# 第2章 乙\n\n正文二。\n", encoding="utf-8")
+
+_a = _bridge.Api()
+_no_vol, _ = _a._parse_for_run({"directory": str(_d)})
+_yes_vol, _ = _a._parse_for_run({"directory": str(_d), "volume_files": True})
+check("不传时整卷算一章（证明这个开关确实起作用）", len(_no_vol) == 1,
+      str(len(_no_vol)))
+check("传了才拆成两章", len(_yes_vol) == 2, str(len(_yes_vol)))
+
+# 源码级：前端的 startRun 必须把 mode==='volume' 传成 volume_files
+_APP = (ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
+check("前端执行路径传了 volume_files",
+      "volume_files: mode === 'volume'" in _APP,
+      "startRun 的参数里缺 volume_files，上传会按一文件一章解析")
+
 print()
 if FAIL:
     print(f"FAILED {FAIL}")

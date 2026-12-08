@@ -281,6 +281,10 @@ export function App() {
     const filter = {
       directory: dir,
       unique_titles: unique,
+      // 卷模式必须一起传下去：执行时后端会**重新读盘**解析，不传的话它会
+      // 按「一文件一章」把整卷当成一章发出去——预览显示 100 章，实际只发
+      // 1 章，而且正文是整卷混在一起的。这是最不能出错的一处。
+      volume_files: mode === 'volume',
       before: filterOn && filterOp === '早于' ? filterDate : undefined,
       after: filterOn && filterOp === '晚于' ? filterDate : undefined,
       chapters: reschedFilterOn ? reschedFilterNum : undefined,
