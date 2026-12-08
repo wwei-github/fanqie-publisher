@@ -5337,6 +5337,46 @@ def record_rest_unprocessed(fail_list, parsed, start, stop, **kw):
         **kw)
 
 
+def resolve_volume_display_name(volumes: list, want: str) -> str | None:
+    """把「规范化卷名」对回平台上**显示的那个名字**。找不到返回 None。
+
+    为什么必须有这一步（2026-12 用户实测，工具当场退出）：
+
+    卷名有两个形态，混用就会永远对不上：
+      · 规范化名：「百道炼长生」——由 volume_name_from_path 去掉「第N卷：」前缀得来，
+        前端「这一批发哪一卷」下拉框传下来的就是它；
+      · 平台显示名：「第二卷：百道炼长生」——DOM 里 `<option>` 的原文，
+        而 SELECT_VOLUME_JS 只认**原文精确相等**。
+
+    于是「切到百道炼长生」在平台上永远找不到，prepare_target_volume 直接
+    返回失败、整批中止，用户只看到「平台上找不到卷」。
+
+    这里做的是双向匹配：原文相等、或规范化后相等，都算同一个卷。
+    返回的是**平台原文**，因为后续 select_volume 必须用它去点 DOM。
+    """
+    want = (want or "").strip()
+    if not want:
+        return None
+    texts = []
+    for v in (volumes or []):
+        t = v.get("text") if isinstance(v, dict) else str(v)
+        if t:
+            texts.append(str(t).strip())
+    # 1) 原文完全相等（用户直接按平台名字填的情况）
+    for t in texts:
+        if t == want:
+            return t
+    # 2) 规范化后相等（前端传的是去掉前缀的卷名）
+    for t in texts:
+        if volume_name_from_path(Path(t)) == want:
+            return t
+    # 3) 万一是用户填了带前缀的、平台是不带的
+    for t in texts:
+        if volume_name_from_path(Path(want)) == volume_name_from_path(Path(t)):
+            return t
+    return None
+
+
 async def prepare_target_volume(page, book_id: str, volume_name: str,
                                 volume_id: str = "") -> tuple[bool, str]:
     """进编辑器**之前**把平台切到目标卷。返回 (ok, 说明)。
@@ -5362,8 +5402,8 @@ async def prepare_target_volume(page, book_id: str, volume_name: str,
     await settle_page(page)
 
     info = await detect_volumes(page)
-    names = [v.get("text") for v in (info.get("volumes") or [])
-             if isinstance(v, dict)]
+    vols = [v for v in (info.get("volumes") or []) if isinstance(v, dict)]
+    names = [v.get("text") for v in vols]
     if not names:
         # 拿不到卷列表：可能确是单卷书，也可能选择器失效。这里不能盲切，
         # 但也不能当成切好了——交给调用方决定。返回 True 会让整卷落到默认卷，
@@ -5371,20 +5411,36 @@ async def prepare_target_volume(page, book_id: str, volume_name: str,
         logger.warning("  未能读取卷列表，无法确认当前卷——"
                        "若平台是多卷作品，新章可能落进默认卷。")
         return True, ""
-    if volume_name not in names:
+
+    # 关键：把「规范化卷名」对回平台**显示原文**再比。
+    # 前端传的是「百道炼长生」，平台 DOM 里是「第二卷：百道炼长生」——
+    # 直接比永远不等，工具会报「平台上找不到卷」并整批退出（2026-12 实测）。
+    display = resolve_volume_display_name(vols, volume_name)
+    if display is None:
         return False, (f"平台上找不到卷「{volume_name}」。"
                        f"现有卷：{'、'.join(n for n in names if n)}")
-    if info.get("currentVolume") == volume_name:
-        logger.info(f"  平台当前已在卷「{volume_name}」")
+    if display != volume_name:
+        logger.info(f"  卷名「{volume_name}」在平台上显示为「{display}」")
+
+    current = info.get("currentVolume")
+    # 当前卷比较同样要走双向匹配：平台当前值也是显示原文。
+    cur_display = resolve_volume_display_name(vols, current) if current else None
+    if cur_display == display or current == display:
+        logger.info(f"  平台当前已在卷「{display}」")
         return True, ""
-    if not await select_volume(page, volume_name):
-        return False, f"切换到卷「{volume_name}」失败。"
+
+    # select_volume 只认原文精确相等，所以传 display（平台原文），不是规范化名。
+    if not await select_volume(page, display):
+        return False, f"切换到卷「{display}」失败（平台上确实有这个卷）。"
     # 切完再确认一次：select_volume 只保证点了，不保证平台真的切过去了。
     info2 = await detect_volumes(page)
-    if info2.get("currentVolume") != volume_name:
-        return False, (f"切换后平台仍在卷「{info2.get('currentVolume') or '未知'}」，"
-                       f"不是目标卷「{volume_name}」。")
-    logger.info(f"  已在建章前切到卷「{volume_name}」")
+    now = info2.get("currentVolume")
+    vols2 = [v for v in (info2.get("volumes") or []) if isinstance(v, dict)]
+    now_display = resolve_volume_display_name(vols2, now) if now else None
+    if not (now == display or now_display == display):
+        return False, (f"切换后平台仍在卷「{now or '未知'}」，"
+                       f"不是目标卷「{display}」。")
+    logger.info(f"  已在建章前切到卷「{display}」")
     return True, ""
 
 
@@ -5451,20 +5507,29 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                 # 没指定（单卷/未指定）时退回末卷，保持原行为。
                 target = None
                 if target_volume:
+                    # 用与 prepare_target_volume 同一个解析器：卷名有「规范化名」
+                    # 与「平台显示名」两种形态，各写一套比较迟早会分叉。
+                    want_display = resolve_volume_display_name(
+                        [{"text": v.get("volume_name") or ""} for v in _vols],
+                        target_volume)
                     for v in _vols:
-                        vn = (v.get("volume_name") or "")
-                        if vn == target_volume \
-                                or volume_name_from_path(Path(vn)) == target_volume:
+                        if (v.get("volume_name") or "") == want_display:
                             target = v
                             break
                     if target is None:
+                        # **不能 fallback 到末卷**：那会让逐章确认盯着一卷、
+                        # 而章实际落在另一卷，把发成功的章判成失败并中止整批
+                        # （这正是「多卷书新章进当前卷」被推翻后最危险的组合）。
                         logger.warning(
                             f"  平台上找不到卷「{target_volume}」，"
-                            f"逐章确认将按末卷进行")
+                            f"逐章确认将不限定卷（靠批末对账兜底）")
                 chosen = target or _vols[-1]
-                tail_vol = chosen.get("volume_id")
-                logger.info(f"  本作品 {len(_vols)} 卷，逐章确认针对"
-                            f"「{chosen.get('volume_name') or tail_vol}」")
+                tail_vol = chosen.get("volume_id") if target else None
+                if target:
+                    logger.info(f"  本作品 {len(_vols)} 卷，逐章确认针对"
+                                f"「{chosen.get('volume_name') or tail_vol}」")
+                else:
+                    logger.warning("  未能确定目标卷，逐章确认不限卷（靠批末对账兜底）")
             if _seed:
                 sig_urls.append(_seed)
                 logger.info("  已预取章节列表签名，逐章确认就绪")

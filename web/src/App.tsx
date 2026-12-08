@@ -369,7 +369,17 @@ export function App() {
     const last = [...events].reverse().find((e) => e.kind === 'result');
     if (!last) return;
     const res = last as unknown as RunResult;
-    if (typeof res.success === 'number') {
+    const hasCounts = typeof res.success === 'number';
+    const hardError = res.ok === false && Boolean(res.error);
+    // 一开始就失败（切卷失败、卷名不符等）时，后端会同时给出 success:0 和
+    // error。**必须优先显示 error**：只报「成功 0，失败 123」等于什么都没说，
+    // 用户只会觉得「工具直接退出了」（2026-12 实测）。
+    if (hasCounts && hardError && (res.success ?? 0) === 0) {
+      Modal.error({
+        title: '未能开始上传',
+        content: <div style={{ whiteSpace: 'pre-wrap' }}>{res.error}</div>,
+      });
+    } else if (hasCounts) {
       const failed = res.failed ?? 0;
       const summary = res.summary ?? `完成：成功 ${res.success}，失败 ${failed}`;
       if (failed > 0) {
@@ -378,6 +388,11 @@ export function App() {
           content: (
             <div>
               <div>{summary}</div>
+              {hardError && (
+                <div style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>
+                  {res.error}
+                </div>
+              )}
               {res.failHint && (
                 <div style={{ marginTop: 8 }}>
                   可在「按章节号筛选」里粘贴：<code>{res.failHint}</code>
@@ -389,7 +404,7 @@ export function App() {
       } else {
         Message.success(summary);
       }
-    } else if (res.ok === false && res.error) {
+    } else if (hardError) {
       // 上传前的校验失败（例如「平台上缺少这些卷」）会以 ok:false 返回，
       // 没有 success 字段。必须显式弹出来：这类拦截是**防止章节落到错误的卷**，
       // 悄悄吞掉的话用户只会看到任务闪一下就没了，然后以为发完了。

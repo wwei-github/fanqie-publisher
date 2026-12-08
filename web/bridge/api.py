@@ -1388,8 +1388,15 @@ class Api:
                     target_volume=str(params.get("targetVolume") or ""),
                 )
                 await fu.save_auth(context)
+                # 「一章都没成功、且失败清单第一行是『卷切换失败』」= 根本没开跑。
+                # 这种情况必须把真正原因带出去：只报「成功 0 失败 123」用户会
+                # 以为工具直接退出了（2026-12 实测，切卷失败时正是如此）。
+                setup_failed = (
+                    success == 0 and bool(fail_list)
+                    and fail_list[0][0] == "卷切换失败")
                 return {
-                    "ok": True,
+                    "ok": not setup_failed,
+                    "error": fail_list[0][1] if setup_failed else None,
                     "success": success,
                     "failed": failed,
                     "total": total,

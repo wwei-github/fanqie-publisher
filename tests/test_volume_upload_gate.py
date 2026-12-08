@@ -128,6 +128,28 @@ check("门被 `if params.get(\"volume_files\")` 包住",
       'if params.get("volume_files"):\n            bad = await self._preflight_volumes'
       in src_guard)
 
+print("== 卷名两种形态必须能对上（2026-12 工具当场退出） ==")
+# 前端传规范化名「百道炼长生」，平台 DOM 里是「第二卷：百道炼长生」。
+# SELECT_VOLUME_JS 只认原文精确相等，直接拿规范化名去切必然点不中——
+# prepare_target_volume 于是返回失败、整批中止，用户只看到「平台上找不到卷」。
+import fanqie_upload as _fu  # noqa: E402
+
+_vols = [{"text": "第一卷：青萍起微末"},
+         {"text": "第二卷：百道炼长生"},
+         {"text": "第三卷：孤城祭山河"}]
+
+check("规范化名 → 对回平台原文",
+      _fu.resolve_volume_display_name(_vols, "百道炼长生") == "第二卷：百道炼长生",
+      str(_fu.resolve_volume_display_name(_vols, "百道炼长生")))
+check("平台原文 → 原样返回",
+      _fu.resolve_volume_display_name(_vols, "第二卷：百道炼长生")
+      == "第二卷：百道炼长生")
+check("第三卷同样对得上",
+      _fu.resolve_volume_display_name(_vols, "孤城祭山河") == "第三卷：孤城祭山河")
+check("真的不存在的卷返回 None",
+      _fu.resolve_volume_display_name(_vols, "根本没有这卷") is None)
+check("空名返回 None", _fu.resolve_volume_display_name(_vols, "") is None)
+
 print("== 建章之前必须先切到目标卷（2026-12 事故的根因） ==")
 # 平台新建章节页**没有卷选择器**，新章进的是「章节管理页当前选中的卷」。
 # 用户实测：平台建了两卷，上传第二卷的章，结果全进了第一卷（默认卷）。
