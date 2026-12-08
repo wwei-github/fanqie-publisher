@@ -88,6 +88,54 @@ export interface ScanResult {
   words: number;
   rows: ChapterRow[];
   duplicateTitles: string[];
+  /** 卷模式：每卷的名称/章数/章号范围 */
+  volumes?: VolumeInfo[];
+  /** 卷模式的解析告警（卷首语并入、重复章号、无 `# 第N章` 行…） */
+  problems?: string[];
+}
+
+export interface VolumeInfo {
+  name: string;
+  file: string;
+  count: number;
+  range: [number, number] | null;
+}
+
+/** 卷同步预览：每类都只带章号与标题，不带正文（体积大且没意义） */
+export interface SyncChapter {
+  num: number;
+  title: string;
+}
+
+export interface SyncVolume {
+  name: string;
+  file: string;
+  skipped: boolean;
+  range: [number, number] | null;
+  new: SyncChapter[];
+  changed: SyncChapter[];
+  unknown: SyncChapter[];
+  sameCount: number;
+}
+
+export interface VolumeSyncPlan {
+  volumes: SyncVolume[];
+  online_only: SyncChapter[];
+  totals: {
+    new: number;
+    changed: number;
+    same: number;
+    unknown: number;
+    online_only: number;
+  };
+}
+
+export interface VolumeSyncResult {
+  ok: boolean;
+  error?: string;
+  sessionExpired?: boolean;
+  plan?: VolumeSyncPlan;
+  problems?: string[];
 }
 
 export interface SchedulePreview {
@@ -158,4 +206,4 @@ export interface RunResult {
   failHint?: string;
 }
 
-export type Mode = 'schedule' | 'publish' | 'draft' | 'edit' | 'reschedule';
+export type Mode = 'schedule' | 'publish' | 'draft' | 'volume' | 'edit' | 'reschedule';

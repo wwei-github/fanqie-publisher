@@ -11,7 +11,7 @@ import { ModePanel } from './components/ModePanel';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import type {
   AppState, AuditResult, Book, BusEvent, Mode, PlatformChapter,
-  RunResult, ScanResult, SchedulePreview, Vocab,
+  RunResult, ScanResult, SchedulePreview, Vocab, VolumeSyncPlan,
 } from './types';
 
 const EMPTY_VOCAB: Vocab = {
@@ -68,6 +68,7 @@ export function App() {
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [audit, setAudit] = useState<AuditResult | null>(null);
+  const [syncPlan, setSyncPlan] = useState<VolumeSyncPlan | null>(null);
   const [platformChapters, setPlatformChapters] = useState<PlatformChapter[]>([]);
   const [collapsed, setCollapsed] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -187,6 +188,9 @@ export function App() {
     if (!target) return;
     const r = await bridge.scanChapters(target, {
       unique_titles: unique,
+      // 卷模式：每个文件是一整卷，文件内按 `# 第N章 标题` 拆章。
+      // 由后端复用同一份 parse_volume_files，前端不重复实现解析。
+      volume_files: mode === 'volume',
       before: filterOn && filterOp === '早于' ? filterDate : undefined,
       after: filterOn && filterOp === '晚于' ? filterDate : undefined,
     });
@@ -195,7 +199,27 @@ export function App() {
       return;
     }
     setScan(r);
-  }, [dir, unique, filterOn, filterOp, filterDate]);
+  }, [dir, unique, filterOn, filterOp, filterDate, mode]);
+
+  // 卷同步预览：**只读**。不动平台、不动台账。
+  // 默认只比标题——章节列表接口没有正文字段，逐字比要一章一章打开编辑页。
+  const doVolumeSync = useCallback(async () => {
+    if (!bookId) { Message.warning(vocab.pickBookMsg); return; }
+    if (!dir) { Message.warning(vocab.pickDirMsg); return; }
+    if (running) { Message.warning('有任务正在运行，等它结束再核对'); return; }
+    setBusy(true);
+    Message.info('正在核对卷文件与平台的差异（只读）…');
+    try {
+      const r = await bridge.volumeSync(dir, bookId, false);
+      if (!r.ok) {
+        Message.error(r.error ?? '核对失败');
+        return;
+      }
+      setSyncPlan(r.plan ?? null);
+    } finally {
+      setBusy(false);
+    }
+  }, [bookId, dir, running, vocab.pickBookMsg, vocab.pickDirMsg]);
 
   const doAudit = useCallback(async () => {
     if (!bookId) { Message.warning(vocab.pickBookMsg); return; }
@@ -574,7 +598,15 @@ export function App() {
             vocab={vocab}
             modeSpec={state.modeSpec}
             mode={mode}
-            onModeChange={setMode}
+            onModeChange={(m) => {
+              // 卷模式与其它模式的解析方式不同（一个文件拆成多章），
+              // 切进/切出这条线必须重扫；否则预览里还是上一模式的旧数据，
+              // 用户会以为卷文件只解析出了一章。其它模式之间解析方式相同，
+              // 不必重扫。
+              const crossesVolumeLine = m === 'volume' || mode === 'volume';
+              setMode(m);
+              if (crossesVolumeLine && dir) void scanDir(dir);
+            }}
             useAi={useAi}
             onUseAi={(v) => { setUseAi(v); void bridge.saveConfig({ use_ai: v }); }}
             headless={headless}
@@ -635,6 +667,25 @@ export function App() {
             </Tabs.TabPane>
           </Tabs>
 
+          {/* 卷模式：每卷的名称/章数/章号范围。卷名是同步时区分「这一卷
+              线上有没有」的唯一依据，只给总章数看不出归属。 */}
+          {scan?.volumes && scan.volumes.length > 0 && (
+            <div className="card" style={{ marginTop: 12 }}>
+              <div style={{ fontSize: 13, marginBottom: 6 }}>
+                共 {scan.volumes.length} 卷 {scan.rows.length} 章
+              </div>
+              {scan.volumes.map((v) => (
+                <div key={v.file} style={{ fontSize: 13, color: 'var(--c-ink-soft)' }}>
+                  卷「{v.name}」 {v.count} 章
+                  {v.range ? `（第 ${v.range[0]}–${v.range[1]} 章）` : '（无章号）'}
+                </div>
+              ))}
+              {scan.problems?.map((p, i) => (
+                <Alert key={i} style={{ marginTop: 6 }} type="warning" content={p} />
+              ))}
+            </div>
+          )}
+
           {scan && scan.duplicateTitles.length > 0 && (
             <Alert
               style={{ marginTop: 8 }}
@@ -656,6 +707,7 @@ export function App() {
             </div>
           )}
 
+          {syncPlan && <VolumeSyncView plan={syncPlan} />}
           {audit && <AuditView audit={audit} vocab={vocab} />}
         </div>
       </div>
@@ -669,6 +721,13 @@ export function App() {
           {running ? '停止' : mode === 'edit' || mode === 'reschedule' ? '开始修改' : '开始上传'}
         </Button>
         <span style={{ width: 1, height: 20, background: 'var(--c-hairline)' }} />
+        {mode === 'volume' && (
+          <Tooltip content="核对卷文件与平台上已有章节的差异：新增 / 待改写 / 未变 / 线上多余。只读，不改任何东西。">
+            <Button size="small" disabled={busy} onClick={() => void doVolumeSync()}>
+              核对卷同步
+            </Button>
+          </Tooltip>
+        )}
         <Tooltip content={vocab.tipAudit}>
           <Button size="small" onClick={() => void doAudit()} disabled={busy}>
             {vocab.btnAudit}
@@ -711,6 +770,64 @@ export function App() {
         onStart={(name) => void startLogin(name)}
         onFinish={() => void finishLogin()}
       />
+    </div>
+  );
+}
+
+/** 卷同步预览。
+ *
+ * 报告里不摆零值（AGENTS.md）：某类没有就整行不出现，而不是写「待改写：0 章」。
+ * 「线上多余」只报告、不提供删除——工具没有删除已发布章节的能力，做成看起来
+ * 能删的样子只会误导。
+ */
+function VolumeSyncView({ plan }: { plan: VolumeSyncPlan }) {
+  const t = plan.totals;
+  const none = t.new === 0 && t.changed === 0 && t.online_only === 0;
+  return (
+    <div className="card" style={{ marginTop: 12 }}>
+      <div className="card-title">卷同步核对（只读）</div>
+      {plan.volumes.map((v) => (
+        <div key={v.file} style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 13, fontWeight: 500 }}>
+            卷「{v.name}」
+            {v.range ? `  第 ${v.range[0]}–${v.range[1]} 章` : ''}
+            {v.skipped ? (
+              <span style={{ color: 'var(--c-ok)', fontWeight: 400 }}>
+                {'  '}—— 文件与上次同步时一致，整卷跳过
+              </span>
+            ) : null}
+          </div>
+          {!v.skipped && (
+            <div style={{ fontSize: 13, color: 'var(--c-ink-soft)', paddingLeft: 12 }}>
+              {v.new.length > 0 && (
+                <div>新增 {v.new.length} 章：{v.new.slice(0, 10).map((c) => `第${c.num}章`).join('、')}{v.new.length > 10 ? ' …' : ''}</div>
+              )}
+              {v.changed.length > 0 && (
+                <div style={{ color: 'var(--c-sched-text)' }}>
+                  待改写 {v.changed.length} 章：{v.changed.slice(0, 10).map((c) => `第${c.num}章`).join('、')}{v.changed.length > 10 ? ' …' : ''}
+                </div>
+              )}
+              {v.unknown.length > 0 && (
+                <div>未比对 {v.unknown.length} 章（标题相同，正文未逐字核对）</div>
+              )}
+              {v.sameCount > 0 && <div>未变 {v.sameCount} 章</div>}
+            </div>
+          )}
+        </div>
+      ))}
+      {plan.online_only.length > 0 && (
+        <Alert
+          style={{ marginTop: 8 }}
+          type="warning"
+          content={`线上有 ${plan.online_only.length} 章本地没有：${plan.online_only.slice(0, 10).map((c) => `第${c.num}章`).join('、')}${plan.online_only.length > 10 ? ' …' : ''}。这些章不会被动——工具没有删除已发布章节的能力。`}
+        />
+      )}
+      {t.new > 0 && (
+        <div style={{ marginTop: 8, fontSize: 12, color: 'var(--c-ink-soft)' }}>
+          新增章会追加到全书末尾（新建章不能指定卷）。卷 1/2/3 都还没上线时依次发即得正确归属。
+        </div>
+      )}
+      {none && <div style={{ color: 'var(--c-ok)' }}>✓ 本地与平台一致，没有需要处理的内容。</div>}
     </div>
   );
 }

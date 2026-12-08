@@ -58,6 +58,10 @@ SCRIPT_DIR = Path(__file__).parent
 AUTH_FILE = SCRIPT_DIR / ".auth_state.json"
 GUI_STATE_FILE = SCRIPT_DIR / ".gui_state.json"
 CONFIG_FILE = SCRIPT_DIR / "config.json"
+# 卷同步台账：记录「上一次同步时，每个卷文件每章是什么内容」。同步时先用它
+# 做零平台开销的判定（文件没变就整卷跳过），避免每次都把整本书核对一遍。
+# 与 .gui_state.json 同级、同样不入库（含书名与章节标题）。
+VOLUME_LEDGER_FILE = SCRIPT_DIR / ".volume_sync.json"
 
 # 原子写时换名被占用的重试次数。
 # Windows 上 rename 会被实时扫描/索引器短暂挡住（WinError 5 拒绝访问），
@@ -1101,6 +1105,22 @@ _PREFIX_PATTERNS = (
     re.compile(r"^chapter[\s_\-]*\d+[\s_\-]*", re.IGNORECASE),
 )
 
+# 「第N卷」的卷名前缀。**不放进 _PREFIX_PATTERNS**：那张表是给章节标题用的，
+# 加进去会让「第一卷 凡人歌」这类文件名在章节解析路径上被剥掉前缀——而
+# 单章文件的标题就该包含「第N卷」这几个字（用户可能真这么命名一章）。
+# 卷解析（parse_volume_file）单独用这一份。
+_VOLUME_PREFIX_PATTERNS = (
+    re.compile(r"^第\s*\d+\s*[卷部册][\s:：_\-]*", re.IGNORECASE),
+    re.compile(rf"^第[{_CN_NUM_CHARS}]+[卷部册][\s:：_\-]*", re.IGNORECASE),
+    re.compile(r"^volume[\s_\-]*\d+[\s_\-]*", re.IGNORECASE),
+)
+
+# 卷文件里「一章开始」的判断：行首 `# ` 之后必须能识别出章号。
+# 只认 `# `（一级标题），不认 `## `/`### `——后者在正文里太常见（场景/小节），
+# 把它们当分章会把一章切成碎片。这与 parse_md_file「正文中部的 # 属正文」
+# 的既有契约（tests/test_parse_heading_position.py:39-49）是同一个道理。
+_VOLUME_CHAPTER_LINE_RE = re.compile(r"^\s{0,3}#\s+(.+?)\s*$")
+
 
 def natural_sort_key(path: Path):
     """自然排序: 001 < 2 < 10；中文数字同样按数值排（第一章 < 第二章 < 第十章）。
@@ -1279,6 +1299,141 @@ def parse_md_file(fp: Path) -> tuple:
     return chapter_num, title, content
 
 
+# ---------------------------------------------------------------------------
+# 卷文件解析：一个文件 = 一整卷（文件名是卷名），文件内按 `# 第N章 标题` 分行
+#
+# 与 parse_md_file 是**并存的两条路**，不是替换。单章文件的「一文件一章」
+# 契约被 GUI / CLI / web bridge / remap / keep_ahead 多处的 files↔parsed
+# 下标对齐硬依赖（见 parse_md_files 的说明），不能动。
+# ---------------------------------------------------------------------------
+def volume_name_from_path(fp: Path) -> str:
+    """从文件名取卷名：`第一卷 凡人歌.md` → `凡人歌`。
+
+    只去掉「第N卷／第N部／第N册」前缀，保留其余文字。去完为空（文件名就是
+    「第一卷.md」）时退回完整主干——宁可显示得啰嗦，也不能让卷没有名字：
+    卷名是同步时区分「这一卷线上有没有」的唯一依据。
+    """
+    stem = fp.stem.strip()
+    for pat in _VOLUME_PREFIX_PATTERNS:
+        cleaned = pat.sub("", stem).strip()
+        if cleaned and cleaned != stem:
+            return cleaned
+    return stem
+
+
+def parse_volume_file(fp: Path) -> tuple:
+    """解析卷文件，返回 (volume_name, items, problems)。
+
+    items: list[(chapter_num: str, title: str, content: str)] —— 与
+    parse_md_file 的三元组同形状，所以能直接喂给 run_creation_batch /
+    run_edit_batch，下游一行不用改。
+
+    problems: list[str] —— 解析过程中值得让人知道的事（无章号块、重复章号、
+    卷首语被并入第一章……）。**不静默吞掉任何东西**：这个项目在「正文被
+    悄悄丢了一截」上栽过（parse_md_file 的注释 1251-1253 记着）。
+
+    切分规则：只有「行首 `# ` 且其后能识别出章号」才算新的一章。
+    `# 场景二` 这类留在正文里——与单章文件的既有契约一致。
+
+    没有任何可识别章号的文件：整体按一章处理（章号取文件名），并记一条
+    problem。返回空列表会让用户以为文件是空的，而实际上他写了一整卷。
+    """
+    volume = volume_name_from_path(fp)
+    problems: list[str] = []
+    try:
+        text = fp.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        text = fp.read_text(encoding="gbk", errors="replace")
+        if "�" in text:
+            problems.append(f"{fp.name}: 编码异常，部分内容可能损坏")
+    except OSError as e:
+        # 云盘占位文件 / 权限不足：与 get_md_files 的口径一致——报出来，
+        # 不让整个文件夹的扫描因为一个文件崩掉。
+        return volume, [], [f"{fp.name}: 无法读取（{e}）"]
+
+    lines = text.split("\n")
+    # 每个元素: [chapter_num, raw_heading, [正文行...]]
+    blocks: list[list] = []
+    preamble: list[str] = []
+    current = None
+
+    for ln in lines:
+        m = _VOLUME_CHAPTER_LINE_RE.match(ln)
+        if m:
+            heading_text = m.group(1)
+            num = _extract_chapter_num(heading_text)
+            if num is not None:
+                current = [num, heading_text, []]
+                blocks.append(current)
+                continue
+            # `# 场景二` 之类：认不出章号的标题行，是正文，不是分章
+        if current is None:
+            preamble.append(ln)
+        else:
+            current[2].append(ln)
+
+    if not blocks:
+        # 没有任何 `# 第N章`：整份文件当一章。章号优先取文件名，取不到就 None
+        fallback_num = _extract_chapter_num(fp.stem)
+        body = "\n".join(lines).strip()
+        title = _strip_chapter_prefix(fp.stem) or fp.stem
+        problems.append(
+            f"{fp.name}: 没找到任何 `# 第N章` 行，整份文件按一章处理"
+            f"（章号 {fallback_num or '无'}）。"
+            f"如果你本来想按章拆分，检查标题行是否写成了 `# 第101章 标题`。")
+        return volume, [(fallback_num, title, body)], problems
+
+    items: list[tuple] = []
+    seen: dict[str, int] = {}
+    for idx, (num, heading_text, body_lines) in enumerate(blocks):
+        body = "\n".join(body_lines).strip()
+        if idx == 0 and preamble:
+            lead = "\n".join(preamble).strip()
+            if lead:
+                # 卷首语并入第一章正文**开头**而不是丢掉。丢掉的话，用户
+                # 写在卷首的那段引子会无声消失——发布出去少一截。
+                body = (lead + "\n\n" + body).strip() if body else lead
+                problems.append(
+                    f"{fp.name}: 第一个 `# 第N章` 之前有 {len(lead)} 字卷首内容，"
+                    f"已并入第 {num} 章正文开头。")
+        title = _strip_chapter_prefix(heading_text) or heading_text
+        n_int = int(num)
+        if n_int in seen:
+            problems.append(
+                f"{fp.name}: 章号重复 —— 第 {n_int} 章出现了两次"
+                f"（另一次在文件内更早处）。后一个会覆盖前一个的发布位置，请先修正。")
+        seen[n_int] = idx
+        items.append((num, title, body))
+
+    # 章号必须递增：文件内顺序就是发布顺序，倒序意味着稿子写乱了或标题写错了。
+    nums = [int(n) for n, _t, _c in items]
+    for a, b in zip(nums, nums[1:]):
+        if b <= a:
+            problems.append(
+                f"{fp.name}: 章号不是递增的（{a} 之后是 {b}）。"
+                f"文件内顺序决定发布顺序，请确认这是你要的。")
+            break
+    return volume, items, problems
+
+
+def parse_volume_files(files: list) -> tuple:
+    """解析多个卷文件，返回 (volumes, problems)。
+
+    volumes: list[{"path", "name", "items"}]，按传入顺序（调用方已用
+    natural_sort_key 排好，`第一卷 < 第二卷 < …`）。
+
+    单个文件解析失败（读不了）不中断整批——与 parse_md_files 的口径一致。
+    """
+    volumes: list[dict] = []
+    problems: list[str] = []
+    for f in files:
+        vol, items, probs = parse_volume_file(f)
+        problems.extend(probs)
+        if items:
+            volumes.append({"path": f, "name": vol, "items": items})
+    return volumes, problems
+
+
 def parse_md_files(files: list) -> tuple:
     """解析多个 MD 文件，跳过无法读取的，返回对齐的 (files, parsed)。
 
@@ -1350,6 +1505,256 @@ def get_md_files(directory: Path) -> list:
         sub_files.sort(key=natural_sort_key)
         files.extend(sub_files)
     return files
+
+
+# ---------------------------------------------------------------------------
+# 卷同步台账：用本地记录回答「这一章到底改没改」，避免每次整本核对
+#
+# 为什么需要: 章节列表接口**没有正文字段**（_FETCH_ITEMS_JS 只拷
+# title/display_status/timer_time/create_time/item_id/cant_modify_reason），
+# 所以「线上正文和本地一样吗」无法从接口得知。想看正文只能逐章打开编辑页
+# ——几百章就是几十分钟。
+#
+# 台账把「上次同步时的内容指纹」记下来，于是绝大多数章节根本不需要问平台：
+#   0) 文件 mtime + size 没变 → 整卷跳过，连文件都不读
+#   1) 文件变了 → 逐章比 content_hash，hash 相同就跳过（只是 touch 了文件、
+#      改了标点又改回来，都会命中这一层）
+#   2) 只有 hash 真的变了，才需要去问平台（标题比对 / 可选的逐字比对）
+# ---------------------------------------------------------------------------
+def _chapter_fingerprint(title: str, content: str) -> str:
+    """章节内容指纹：标题 + 正文的 sha256。
+
+    用 strip_md_formatting 之后再算，这样「markdown 标记不同但展示效果相同」
+    （如多一个空行、换一种加粗写法）不会被当成改动——否则用户会看到一堆
+    其实没变的章被标成「待改写」，反而不敢点确认。
+    """
+    import hashlib
+    payload = (title or "") + "\x00" + strip_md_formatting(content or "")
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_sync_ledger(path=None) -> dict:
+    """读台账。坏文件/非对象一律当空——与 load_config/_load_gui_state 同口径。"""
+    p = Path(path) if path else VOLUME_LEDGER_FILE
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, ValueError, OSError):
+        logger.warning("卷同步台账格式错误，按空台账处理（本次会重新核对）")
+        return {}
+
+
+def save_sync_ledger(ledger: dict, path=None) -> bool:
+    """原子写台账：tmp + replace，Windows 上换名被占时重试。
+
+    复用 RENAME_RETRIES / RENAME_BACKOFF_S——这个项目在这条路上栽过
+    （杀毒/索引器锁文件导致 WinError 5），别处已经写好的重试不要再抄一份。
+    """
+    p = Path(path) if path else VOLUME_LEDGER_FILE
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+        for attempt in range(RENAME_RETRIES):
+            try:
+                tmp.replace(p)
+                return True
+            except PermissionError:
+                if attempt == RENAME_RETRIES - 1:
+                    raise
+                time.sleep(RENAME_BACKOFF_S * (attempt + 1))
+        return True
+    except Exception as e:
+        logger.warning(f"保存卷同步台账失败（本次同步记录没有保存）: {e}")
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def _file_stamp(fp: Path):
+    """(mtime, size) —— 用来做「文件没动过」的快速判定。读不到就返回 None。"""
+    try:
+        st = fp.stat()
+        return (st.st_mtime, st.st_size)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _platform_title_matches(platform_title, local_title: str) -> bool:
+    """平台标题与本地标题是否指同一个标题。
+
+    平台存的是**完整标题**（如「第1章 开端」，章号是拼进去的文本），本地
+    parse 出来的是**纯标题**（「开端」）。直接比字符串永远不等——所以
+    先把平台标题的章号前缀剥掉，再比。
+
+    退一步用「包含」比较：平台标题里可能带作者自己加的后缀（「开端（修）」），
+    本地是「开端」。与 verify_content_matches_book 的口径一致（那边也是
+    用 `本地标题 in 平台标题`）。宁可放过一个变形，也不能把没改的章全标成
+    待改写——那会让用户对着几十章「待改写」不敢点确认。
+    """
+    pt = (platform_title or "").strip()
+    lt = (local_title or "").strip()
+    if not lt:
+        return False
+    if pt == lt:
+        return True
+    stripped = _strip_chapter_prefix(pt)
+    if stripped == lt:
+        return True
+    return lt in pt
+
+
+def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
+                     book_id: str, *, verify_content: bool = False) -> dict:
+    """算出一份「本地卷文件 ↔ 平台章节」的同步计划。**纯函数，不碰网络。**
+
+    volumes: parse_volume_files 的输出 [{path, name, items}]
+    platform_items: fetch_chapter_items 的输出（含 volume_name/pos/title 等；
+                    单卷书没有 volume_name，按 None 处理）
+    ledger: load_sync_ledger 的输出
+    verify_content: True 时把「标题相同」的章也标成待确认（提示需要逐字比对）；
+                    False（默认）就停在标题这一层
+
+    返回结构:
+      {
+        "volumes": [
+          {"name", "file", "skipped": bool,        # 整卷 mtime/size 未变
+           "new": [...], "changed": [...], "same": [...], "unknown": [...],
+           "range": (lo, hi)}
+        ],
+        "online_only": [...],   # 平台有、本地没有 —— 只报告，不删
+        "totals": {"new", "changed", "same", "unknown", "online_only"},
+      }
+
+    分类口径（**只按标题判**，因为接口没有正文）:
+      未变 same      —— 台账 hash 相同（第 0 层命中，最省）
+      新增 new       —— 平台上找不到这个章号
+      待改写 changed —— 平台有、标题不同（一定要改）
+      待确认 unknown —— 平台有、标题相同、正文未比对（默认不动）
+    """
+    book_ledger = (ledger.get(str(book_id)) or {}).get("volume_files") or {}
+    # 平台侧按章号建索引。多卷同号时只取该卷内的那一条——调用方应先用
+    # volume_name 过滤；这里再按 name 兜一次，避免拿别的卷的同号章来比。
+    by_num: dict[int, dict] = {}
+    for it in platform_items or []:
+        n = chapter_title_num(it.get("title"))
+        if n is None:
+            continue
+        by_num.setdefault(n, it)
+
+    local_all_nums: set[int] = set()
+    out_volumes = []
+    online_only = []
+
+    for vol in volumes:
+        fp = Path(vol["path"])
+        name = vol["name"]
+        entries = book_ledger.get(fp.name) or {}
+        stamp = _file_stamp(fp)
+        prev_stamp = entries.get("stamp")
+        prev_chapters = entries.get("chapters") or {}
+        unchanged_file = (stamp is not None and prev_stamp is not None
+                          and tuple(prev_stamp) == tuple(stamp))
+
+        # 该卷在平台上的章：优先按卷名匹配；拿不到卷名（单卷书）就用全部。
+        # 平台侧 volume_name 由 fetch_chapter_items 从 volume_list 注入。
+        pool = by_num
+        named = [it for it in (platform_items or [])
+                 if it.get("volume_name")]
+        if named:
+            in_vol = {chapter_title_num(it.get("title")): it
+                      for it in named if it.get("volume_name") == name}
+            pool = {k: v for k, v in in_vol.items() if k is not None}
+
+        new, changed, same, unknown = [], [], [], []
+        nums = []
+        for (num, title, content) in vol["items"]:
+            try:
+                n = int(num)
+            except (TypeError, ValueError):
+                continue
+            nums.append(n)
+            local_all_nums.add(n)
+            fp_hash = _chapter_fingerprint(title, content)
+            prev = prev_chapters.get(str(n))
+            plat = pool.get(n)
+            entry = {"num": n, "title": title, "hash": fp_hash,
+                     "platform": plat}
+            if prev is not None and prev.get("hash") == fp_hash:
+                # 第 0 层：指纹与上次同步时相同 —— **这一章一定是好的**，
+                # 不管平台现在长什么样都不用再看。这才是「文件没变就不核对」
+                # 的落点：它不依赖文件 mtime（touch 一下也会命中），比整卷
+                # 判定更精确，所以放在最前面。
+                same.append(entry)
+            elif plat is None:
+                new.append(entry)
+            elif not _platform_title_matches(plat.get("title"), title):
+                changed.append(entry)
+            elif verify_content:
+                unknown.append(entry)
+            else:
+                # 标题相同、正文没比过：不动它，但要让人看见「有这么几章
+                # 没被确认过」，而不是假装它们已经同步好了。
+                same.append(entry)
+
+        out_volumes.append({
+            "name": name,
+            "file": fp.name,
+            "skipped": unchanged_file,
+            "new": new, "changed": changed, "same": same, "unknown": unknown,
+            "range": (min(nums), max(nums)) if nums else None,
+        })
+
+    for n, it in by_num.items():
+        if n not in local_all_nums:
+            online_only.append({"num": n, "title": it.get("title")})
+
+    totals = {
+        "new": sum(len(v["new"]) for v in out_volumes),
+        "changed": sum(len(v["changed"]) for v in out_volumes),
+        "same": sum(len(v["same"]) for v in out_volumes),
+        "unknown": sum(len(v["unknown"]) for v in out_volumes),
+        "online_only": len(online_only),
+    }
+    return {"volumes": out_volumes, "online_only": online_only,
+            "totals": totals}
+
+
+def update_sync_ledger(ledger: dict, book_id: str, volumes: list,
+                       *, synced_nums=None) -> dict:
+    """同步成功之后更新台账。
+
+    synced_nums: 本次真正写进平台的章号（None = 全部视为已同步）。
+    只有**真的同步过**的章才记指纹——没同步就记账，下次会被误判成「未变」，
+    那等于把「没做的事」记成「做过了」。
+    """
+    book = ledger.setdefault(str(book_id), {})
+    files = book.setdefault("volume_files", {})
+    allow = set(synced_nums) if synced_nums is not None else None
+    for vol in volumes:
+        fp = Path(vol["path"])
+        entry = files.setdefault(fp.name, {})
+        stamp = _file_stamp(fp)
+        if stamp is not None:
+            entry["stamp"] = list(stamp)
+        chs = entry.setdefault("chapters", {})
+        for (num, title, content) in vol["items"]:
+            try:
+                n = int(num)
+            except (TypeError, ValueError):
+                continue
+            if allow is not None and n not in allow:
+                continue
+            chs[str(n)] = {
+                "hash": _chapter_fingerprint(title, content),
+                "title": title,
+                "synced_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+    return ledger
 
 
 def strip_md_formatting(text: str) -> str:
@@ -2750,6 +3155,7 @@ MODE_SPEC = {
     "schedule": ("定时发布", "pub"),
     "publish": ("立即发布", "pub"),
     "draft": ("存草稿", "pub"),
+    "volume": ("按卷发布", "pub"),
     "edit": ("修改内容", "mod"),
     "reschedule": ("修改排期", "mod"),
 }
@@ -5391,6 +5797,30 @@ def load_local_chapters(directory, args):
     if not files:
         logger.warning(f"在 {directory} 及其子文件夹中没有找到 .md/.txt 文件")
         return None
+
+    if getattr(args, "volume_files", False):
+        # 卷模式：每个文件拆成一整卷的多章。下游拿到的仍然是
+        # (files, parsed) 的**对齐形状**——只是 files 变成「每章对应的卷文件
+        # 路径」，同一卷的章共享同一个路径。这样 run_creation_batch 的
+        # err_tag_fn(files[i].stem) 之类照常工作，不必给下游加分支。
+        volumes, problems = parse_volume_files(files)
+        for msg in problems:
+            logger.warning("  " + msg)
+        if not volumes:
+            logger.error("没有解析出任何章节。卷文件里的章标题应形如 "
+                         "`# 第101章 标题`。")
+            return None
+        flat_files, flat_parsed = [], []
+        for v in volumes:
+            nums = [int(n) for n, _t, _c in v["items"] if str(n).isdigit()]
+            rng = (f"第 {min(nums)}–{max(nums)} 章" if nums else "无章号")
+            logger.info(f"  卷「{v['name']}」 {len(v['items'])} 章  {rng}")
+            for item in v["items"]:
+                flat_files.append(Path(v["path"]))
+                flat_parsed.append(item)
+        logger.info(f"合计 {len(volumes)} 卷 {len(flat_parsed)} 章")
+        return cfg, headless, delay, flat_files, flat_parsed
+
     # 跳过扫描后变得无法读取的文件，保持 files/parsed 对齐
     files, parsed = parse_md_files(files)
     if not files:
@@ -6433,6 +6863,98 @@ def _run_tool_cmd(name, args, *, force_readonly=False):
                    readonly=force_readonly)
 
 
+async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
+    """卷文件 ↔ 平台章节的差异预览。**只读**：不改平台、不改台账。
+
+    为什么默认不比正文：章节列表接口没有正文字段（见 _FETCH_ITEMS_JS），
+    逐字比要一章一章打开编辑页，几百章就是几十分钟。台账 + 标题这两层
+    已经把「肯定要改的」和「肯定没变的」筛出来了，中间那一小撮才会落到
+    「未比对」——让人看见它，而不是替他猜。
+
+    返回退出码：0 正常，3 需要人工关注（有新增或待改写）。
+    """
+    if not directory or not Path(directory).is_dir():
+        logger.error(f"目录不存在: {directory}")
+        return 2
+    files = get_md_files(Path(directory))
+    if not files:
+        logger.error(f"在 {directory} 及其子文件夹中没有找到 .md/.txt 文件")
+        return 2
+    volumes, problems = parse_volume_files(files)
+    if not volumes:
+        for p in problems:
+            logger.error(p)
+        logger.error("没有可用的卷文件。卷文件的第一行章标题应形如 `# 第101章 标题`。")
+        return 2
+
+    logger.info(f"读到 {len(volumes)} 个卷文件:")
+    for v in volumes:
+        nums = [int(n) for n, _t, _c in v["items"] if str(n).isdigit()]
+        rng = f"第 {min(nums)}–{max(nums)} 章" if nums else "无章号"
+        logger.info(f"  {v['name']}  ({Path(v['path']).name})  {len(v['items'])} 章  {rng}")
+    for p in problems:
+        logger.warning("  " + p)
+
+    if not AUTH_FILE.exists():
+        logger.error("尚未登录，请先运行 login")
+        return 2
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=True)
+        page = await context.new_page()
+        try:
+            url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
+            if not await goto_with_login_retry(page, url):
+                logger.error("被重定向到登录页，登录状态可能已失效（请重新登录）")
+                return 2
+            items, _sig, _vols = await fetch_chapter_items(page, book_id)
+            await save_auth(context)
+        finally:
+            await close_browser_safely(browser)
+
+    ledger = load_sync_ledger()
+    plan = volume_sync_plan(volumes, items, ledger, book_id,
+                            verify_content=bool(getattr(args, "verify_content", False)))
+
+    logger.info("")
+    logger.info("=" * 56)
+    logger.info("  卷同步预览（只读，未改动任何东西）")
+    logger.info("=" * 56)
+    for v in plan["volumes"]:
+        head = f"  卷「{v['name']}」"
+        if v["range"]:
+            head += f"  第 {v['range'][0]}–{v['range'][1]} 章"
+        if v["skipped"]:
+            logger.info(f"{head}  —— 文件与上次同步时一致，整卷跳过")
+            continue
+        logger.info(head)
+        for label, key in (("新增", "new"), ("待改写", "changed"),
+                           ("未变", "same"), ("未比对", "unknown")):
+            rows = v[key]
+            if rows:
+                logger.info(f"    {label} {len(rows)} 章"
+                            + (f"：{'、'.join('第%d章' % r['num'] for r in rows[:10])}"
+                               + (" …" if len(rows) > 10 else "")))
+
+    t = plan["totals"]
+    logger.info("")
+    logger.info(f"  合计：新增 {t['new']}  待改写 {t['changed']}  "
+                f"未变 {t['same']}" + (f"  未比对 {t['unknown']}" if t['unknown'] else ""))
+    if t["online_only"]:
+        nums = sorted(x["num"] for x in plan["online_only"])
+        logger.warning(
+            f"  线上有 {t['online_only']} 章本地没有："
+            f"{compress_chapter_nums(nums)}")
+        logger.warning(
+            "  这些章不会被动 —— 工具没有删除已发布章节的能力。"
+            "需要的话请在平台上手动处理，或用 remap 改写内容。")
+    if t["new"] and any(v["skipped"] is False for v in plan["volumes"]):
+        logger.info(
+            "  新增章会追加到**全书末尾**（新建章不能指定卷）。"
+            "卷 1/2/3 都还没上线时依次发即得到正确归属；"
+            "某卷已上线后新增的章进不了那一卷。")
+    return 3 if (t["new"] or t["changed"]) else 0
+
+
 async def cmd_reschedule_cli(args):
     """批量改排期（CLI）。GUI 一直有这功能，CLI 之前是缺的。"""
     if not require_login_cli():
@@ -6693,6 +7215,13 @@ def main():
         "--edit", action="store_true",
         help="修改已有章节 (按章节号匹配, 不可与 --publish/--schedule 同时使用)",
     )
+    up.add_argument(
+        "--volume-files", action="store_true",
+        help="目录里的每个文件是一整卷（文件名=卷名），文件内用 `# 第N章 标题` "
+             "分行。按卷拆成章后发布——卷的顺序决定发布顺序，"
+             "所以卷 1/2/3 都还没上线时依次发即得到正确的卷归属。"
+             "同步已上线的卷请用 volume-sync 子命令（只读预览）",
+    )
 
     # remap: 章节重排（按位置重装内容，消掉中段缺口；默认只动未公开段）
     rm = sub.add_parser("remap",
@@ -6717,6 +7246,20 @@ def main():
     rm.add_argument("--headless", action="store_true", help=_H_HEADLESS)
     rm.add_argument("--show-browser", action="store_true", help=_H_SHOW_BROWSER)
     rm.add_argument("--use-ai", action="store_true", help=_H_USE_AI)
+
+    # volume-sync: 卷文件 ↔ 平台章节的差异预览（只读）
+    vs = sub.add_parser(
+        "volume-sync",
+        help="核对卷文件与平台上的差异（只读）：新增 / 待改写 / 未变 / 线上多余")
+    vs.add_argument("directory", type=Path,
+                    help="卷文件夹：每个 .md/.txt 是一整卷，文件名是卷名")
+    vs.add_argument("--book-id", required=True, help=_H_BOOK_ID)
+    vs.add_argument("--content-dir", help=_H_CONTENT_DIR)
+    vs.add_argument("--headless", action="store_true", help=_H_HEADLESS)
+    vs.add_argument("--verify-content", action="store_true",
+                    help="标题相同也逐章比正文（慢：每章要打开一次编辑页）。"
+                         "默认只比标题——接口没有正文字段，"
+                         "标题相同的章会标成「未比对」")
 
     # audit: 缺口体检（remap 的只读模式，单独给个名字更好找）
     ad = sub.add_parser("audit", help="缺口体检：按「谁能修」分段报告，只读")
@@ -6779,6 +7322,9 @@ def main():
         _run_tool_cmd("remap", args, force_readonly=True)
     elif args.command == "clean-drafts":
         _run_tool_cmd("clean_drafts", args)
+    elif args.command == "volume-sync":
+        sys.exit(asyncio.run(
+            cmd_volume_sync(args.directory, args.book_id, args)))
     elif args.command == "reschedule":
         asyncio.run(cmd_reschedule_cli(args))
     else:

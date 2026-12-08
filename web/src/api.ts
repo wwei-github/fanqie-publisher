@@ -67,6 +67,11 @@ export const bridge = {
   scanChapters: (directory: string, opts: Record<string, unknown>) =>
     call<import('./types').ScanResult>('scan_chapters', directory, opts),
 
+  /** 卷同步预览（只读）：新增 / 待改写 / 未变 / 未比对 / 线上多余 */
+  volumeSync: (directory: string, bookId: string, verifyContent = false) =>
+    call<import('./types').VolumeSyncResult>(
+      'volume_sync', directory, bookId, verifyContent),
+
   previewSchedule: (count: number, start: string, time: string, perDay: number) =>
     call<import('./types').SchedulePreview>(
       'preview_schedule', count, start, time, perDay),

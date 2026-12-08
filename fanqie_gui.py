@@ -26,7 +26,7 @@ from pathlib import Path
 try:
     from fanqie_upload import (
         load_config,
-        parse_md_files, get_md_files, strip_md_formatting,
+        parse_md_files, get_md_files, strip_md_formatting, parse_volume_files,
         deduplicate_titles, compute_schedule, validate_times,
         parse_chapter_spec, filter_by_chapter_spec, parse_time_spec,
         parse_datetime, TIMER_INPUT_FORMATS,
@@ -1860,6 +1860,17 @@ class FanqieGUI:
             return
 
         self._on_book_changed()
+        # 「按卷发布」与其它模式的解析方式不同（一个文件拆成多章），切进/切出
+        # 这个模式必须重扫一次目录；否则预览里还是上一个模式留下的数据，
+        # 用户会以为卷文件只解析出了一章。其它模式之间切换不需要重扫
+        # （解析方式相同），只在跨过卷模式这条线时才做。
+        if mode == "volume" or getattr(self, "_last_mode", None) == "volume":
+            self._last_mode = mode
+            self._reload_chapters()
+            self._refresh_preview()
+            self._schedule_config_save()
+            return
+        self._last_mode = mode
         # 预览头部要立刻反映新模式：_on_book_changed 在未选作品时提前 return，
         # 不刷新的话「模式: 修改内容」会一直挂在切走之后的预览上
         self._refresh_preview()
@@ -3300,6 +3311,35 @@ class FanqieGUI:
                               "把章节文件放进来后点 ↻ 重新扫描，或换一个文件夹。")
             return
 
+        # 「按卷发布」模式：每个文件拆成一整卷的多章。
+        # 用**同一个 (files, parsed) 对齐形状**交出去——files 里同一卷的章
+        # 共享同一个路径，所以下游（预览、err_tag、失败清单）一行不用改。
+        if self.mode_var.get() == "volume":
+            volumes, problems = parse_volume_files(self._all_files)
+            for msg in problems:
+                logger.warning("  " + msg)
+            flat_files, flat_parsed, lines = [], [], []
+            for v in volumes:
+                nums = [int(n) for n, _t, _c in v["items"] if str(n).isdigit()]
+                rng = f"第 {min(nums)}–{max(nums)} 章" if nums else "无章号"
+                lines.append(f"  卷「{v['name']}」 {len(v['items'])} 章  {rng}")
+                for item in v["items"]:
+                    flat_files.append(Path(v["path"]))
+                    flat_parsed.append(item)
+            self._all_files, self._all_parsed = flat_files, flat_parsed
+            if not self._all_files:
+                self._clear_scan_result()
+                self._set_preview(
+                    "卷文件里没有解析出任何章节。\n"
+                    "章标题应形如：`# 第101章 标题`（一级标题 + 章号）。\n"
+                    "没有这种行的文件会被整份当成一章。")
+                return
+            logger.info(f"按卷解析：{len(volumes)} 卷 {len(flat_parsed)} 章")
+            for ln in lines:
+                logger.info(ln)
+            self._apply_date_filter()
+            return
+
         # 跳过扫描后变得无法读取的文件（云端离线占位/被删/无权限），并保持
         # _all_files 与 _all_parsed 一一对齐——否则解析在列表推导处抛 OSError，
         # 刷新整段中断且二者失配，后续按日期筛选会 IndexError。
@@ -3565,6 +3605,14 @@ class FanqieGUI:
         count_str = (f"{kept_count}/{len(self.files)}" if filter_active
                      else str(len(self.files)))
         summary = f"总计: {count_str} 章, {display_words} 字 | 模式: {MODE_LABELS[mode]}"
+        if mode == "volume":
+            # 卷模式要让人一眼看到「这些章来自哪几卷」。卷名是同步时区分
+            # 「这一卷线上有没有」的依据，只给章数看不出归属。
+            from collections import Counter
+            vol_counts = Counter(f.stem for f in self.files)
+            if vol_counts:
+                summary += " | " + "  ".join(
+                    f"{n}×{c}" for n, c in vol_counts.items())
         if autocont_wait:
             summary += " | 自动接续: 正在读平台队列，稍候"
         elif autocont_start:

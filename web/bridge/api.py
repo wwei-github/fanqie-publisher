@@ -486,11 +486,36 @@ class Api:
         d = Path(directory or "")
         if not directory or not d.is_dir():
             return {"ok": False, "error": "目录不存在或不可读"}
+        volume_mode = bool((opts or {}).get("volume_files"))
+        volume_info = []
+        problems = []
         try:
             files = fu.get_md_files(d)
-            files, parsed = fu.parse_md_files(files)
+            if volume_mode:
+                # 卷模式：每个文件拆成一整卷的多章。保持 (files, parsed) 对齐，
+                # 同一卷的章共享同一个文件路径——下游一个分支都不用加。
+                vols, problems = fu.parse_volume_files(files)
+                flat_files, flat_parsed = [], []
+                for v in vols:
+                    nums = [int(n) for n, _t, _c in v["items"] if str(n).isdigit()]
+                    volume_info.append({
+                        "name": v["name"],
+                        "file": Path(v["path"]).name,
+                        "count": len(v["items"]),
+                        "range": [min(nums), max(nums)] if nums else None,
+                    })
+                    for item in v["items"]:
+                        flat_files.append(Path(v["path"]))
+                        flat_parsed.append(item)
+                files, parsed = flat_files, flat_parsed
+            else:
+                files, parsed = fu.parse_md_files(files)
         except Exception as e:
             return {"ok": False, "error": str(e)}
+        if volume_mode and not files:
+            return {"ok": False,
+                    "error": "卷文件里没有解析出任何章节。章标题应形如 `# 第101章 标题`。",
+                    "problems": problems}
 
         total_before_filter = len(files)
 
@@ -535,7 +560,68 @@ class Api:
             "rows": rows,
             # 重名要提前说：番茄不允许同名章节，等发到一半被拒就晚了。
             "duplicateTitles": dup,
+            # 卷模式额外信息：每卷名称/章数/章号范围，以及解析告警
+            # （卷首语并入、重复章号、没有 # 第N章 行……）。
+            "volumes": volume_info,
+            "problems": problems,
         })
+
+    def volume_sync(self, directory: str, book_id: str, verify_content: bool = False):
+        """卷文件 ↔ 平台章节的差异预览。**只读**，不改平台、不改台账。
+
+        默认只比标题：章节列表接口没有正文字段，逐字比要一章一章打开编辑页。
+        本地台账把「上次同步时的指纹」记下来，于是文件没变的章连标题都不用比
+        ——这正是「减少多余核对」的落点。
+        """
+        return _call_async(
+            self, self._volume_sync_impl(directory, book_id, verify_content))
+
+    async def _volume_sync_impl(self, directory, book_id, verify_content):
+        d = Path(directory or "")
+        if not directory or not d.is_dir():
+            return {"ok": False, "error": "目录不存在或不可读"}
+        files = fu.get_md_files(d)
+        if not files:
+            return {"ok": False, "error": "目录中没有 .md/.txt 文件"}
+        volumes, problems = fu.parse_volume_files(files)
+        if not volumes:
+            return {"ok": False,
+                    "error": "没有可用的卷文件。章标题应形如 `# 第101章 标题`。",
+                    "problems": problems}
+        if not fu.AUTH_FILE.exists():
+            return {"ok": False, "error": "尚未登录，请先点「登录 / 新建」"}
+
+        async with fu.async_playwright() as p:
+            browser, context = await fu.create_context(p, headless=True)
+            page = await context.new_page()
+            try:
+                url = fu.CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
+                if not await fu.goto_with_login_retry(page, url):
+                    return {"ok": False, "sessionExpired": True,
+                            "error": "被重定向到登录页，请重新登录"}
+                items, _sig, _vols = await fu.fetch_chapter_items(page, book_id)
+                await fu.save_auth(context)
+            finally:
+                await fu.close_browser_safely(browser)
+
+        plan = fu.volume_sync_plan(
+            volumes, items, fu.load_sync_ledger(), book_id,
+            verify_content=bool(verify_content))
+        # 前端只拿章号+标题，不拿 content（体积大且没意义）
+        slim = {"volumes": [], "online_only": plan["online_only"],
+                "totals": plan["totals"]}
+        for v in plan["volumes"]:
+            slim["volumes"].append({
+                "name": v["name"], "file": v["file"], "skipped": v["skipped"],
+                "range": v["range"],
+                "new": [{"num": e["num"], "title": e["title"]} for e in v["new"]],
+                "changed": [{"num": e["num"], "title": e["title"]}
+                            for e in v["changed"]],
+                "unknown": [{"num": e["num"], "title": e["title"]}
+                            for e in v["unknown"]],
+                "sameCount": len(v["same"]),
+            })
+        return _jsonable({"ok": True, "plan": slim, "problems": problems})
 
     # ---- 排期 -----------------------------------------------------------
 
@@ -1075,7 +1161,18 @@ class Api:
         if not directory or not d.is_dir():
             return None, "目录不存在或不可读"
         files = fu.get_md_files(d)
-        files, parsed = fu.parse_md_files(files)
+        if opts.get("volume_files"):
+            # 与 scan_chapters 的卷模式同一条路：每个文件拆成一整卷的多章，
+            # 保持 files/parsed 对齐（同一卷的章共享同一个路径）。
+            vols, _probs = fu.parse_volume_files(files)
+            flat_files, flat_parsed = [], []
+            for v in vols:
+                for item in v["items"]:
+                    flat_files.append(Path(v["path"]))
+                    flat_parsed.append(item)
+            files, parsed = flat_files, flat_parsed
+        else:
+            files, parsed = fu.parse_md_files(files)
 
         before, after = opts.get("before"), opts.get("after")
         if before or after:

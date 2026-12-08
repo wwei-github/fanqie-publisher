@@ -57,6 +57,7 @@ CAPABILITIES = [
     ("刷新作品列表", "refresh_books"),
     ("选章节文件夹", "pick_directory"),
     ("扫描/解析章节预览", "scan_chapters"),
+    ("卷同步核对（只读）", "volume_sync"),
     ("排期预览", "preview_schedule"),
     ("抓平台章节列表", "fetch_platform_chapters"),
     ("缺口体检", "run_audit"),
