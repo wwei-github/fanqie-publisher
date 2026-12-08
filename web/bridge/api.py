@@ -160,6 +160,45 @@ def _jsonable(v):
     return str(v)
 
 
+def _filter_by_mtime(files, parsed, before, after):
+    """按文件修改时间筛选，保持 files / parsed 一一对齐。
+
+    为什么必须单独兜住 stat：**云盘同步目录**（Google Drive / OneDrive /
+    iCloud 的桌面客户端）里的「仅在线」占位文件，在内容下载到本地之前
+    ``stat()`` 会抛 OSError；盘符断开时还会抛 OverflowError / ValueError
+    （越界 mtime）。Tk 版 ``_apply_date_filter``（fanqie_gui.py:3339）与
+    CLI ``apply_cli_filters.mtime_ok``（fanqie_upload.py:5306）早就都兜了，
+    Web 版最初漏了——一个占位文件就能让整次扫描/上传裸崩，而用户看到的是
+    「点了没反应」。两个入口行为必须一致，所以照同一口径：告警、跳过、继续。
+
+    2026-12 实测：本机 Google Drive 同步目录里的真实文件 stat/read 均正常，
+    没有占位文件；但云盘客户端按需下载的策略随时会造出占位文件，不能赌。
+    """
+    b = _parse_dt(before) if before else None
+    a = _parse_dt(after) if after else None
+    kept = []
+    skipped = 0
+    for p, item in zip(files, parsed):
+        try:
+            mt = datetime.fromtimestamp(p.stat().st_mtime)
+        except (OSError, OverflowError, ValueError):
+            skipped += 1
+            fu.logger.warning(f"  跳过读不到修改时间的文件: {p.name}")
+            continue
+        # 边界语义必须与 CLI/GUI 逐字一致（fanqie_gui.py:3337 原注释）：
+        # 晚于 = 含边界（>=），早于 = 不含（<）。两边差一分钟，同一份补传
+        # 清单换个入口跑就会差一章。
+        if a and mt < a:
+            continue        # 晚于 a：保留 mt >= a
+        if b and mt >= b:
+            continue        # 早于 b：保留 mt < b
+        kept.append((p, item))
+    if skipped:
+        fu.logger.warning(f"  共跳过 {skipped} 个读不到修改时间的文件"
+                          f"（云盘未下载完 / 权限不足）")
+    return [p for p, _ in kept], [it for _, it in kept]
+
+
 def _read_json_file(path: Path) -> dict:
     """与 fanqie_gui._load_gui_state 同语义：坏文件/非对象一律当空。
 
@@ -459,20 +498,7 @@ class Api:
         before = opts.get("before")
         after = opts.get("after")
         if before or after:
-            def _mt(p: Path) -> datetime:
-                return datetime.fromtimestamp(p.stat().st_mtime)
-            b = _parse_dt(before) if before else None
-            a = _parse_dt(after) if after else None
-            kept = []
-            for p, item in zip(files, parsed):
-                mt = _mt(p)
-                if b and mt > b:
-                    continue
-                if a and mt < a:
-                    continue
-                kept.append((p, item))
-            files = [p for p, _ in kept]
-            parsed = [it for _, it in kept]
+            files, parsed = _filter_by_mtime(files, parsed, before, after)
 
         # 自动处理重名：与 CLI 的 --unique-titles 一致（默认不处理）。
         if opts.get("unique_titles"):
@@ -1053,18 +1079,7 @@ class Api:
 
         before, after = opts.get("before"), opts.get("after")
         if before or after:
-            b = _parse_dt(before) if before else None
-            a = _parse_dt(after) if after else None
-            kept = []
-            for p, item in zip(files, parsed):
-                mt = datetime.fromtimestamp(p.stat().st_mtime)
-                if b and mt > b:
-                    continue
-                if a and mt < a:
-                    continue
-                kept.append((p, item))
-            files = [p for p, _ in kept]
-            parsed = [it for _, it in kept]
+            files, parsed = _filter_by_mtime(files, parsed, before, after)
 
         if opts.get("unique_titles"):
             parsed = fu.deduplicate_titles(parsed)

@@ -1303,19 +1303,48 @@ def get_md_files(directory: Path) -> list:
     exts = (".md", ".txt")
     files: list[Path] = []
     subdirs: list[Path] = []
+
+    def _stat_ok(p: Path) -> str:
+        """条目是普通文件且扩展名对 → 返回扩展名，否则返回空串。
+
+        为什么必须逐条兜住：**云盘同步目录**（Google Drive / OneDrive /
+        iCloud 桌面客户端）里的「仅在线」占位文件，在下载到本地之前
+        ``is_file()``（内部就是 stat）会抛 OSError。原先这里是裸的
+        ``item.is_file()``，一个占位文件就让整次扫描炸掉——而 GUI 在
+        run.bat 后台静默启动 / pythonw 下看不到任何报错，用户只看到
+        「点了刷新没反应」。2026-12 实测：本机 Drive 同步目录本身可读，
+        但客户端按需下载随时会造出占位文件，不能赌它一直全量同步。
+
+        盘符断开 / 越界 mtime 还会抛 OverflowError / ValueError，一并兜住——
+        与 ``apply_cli_filters.mtime_ok``、``fanqie_gui._apply_date_filter``
+        早就采用的同一口径：**告警、跳过该条目、继续扫其余的**。
+        """
+        try:
+            if not p.is_file():
+                return ""
+            ext = p.suffix.lower()
+        except (OSError, OverflowError, ValueError) as e:
+            logger.warning(f"跳过读不到的条目 {p.name}: {e}")
+            return ""
+        return ext if ext in exts else ""
+
     for item in directory.iterdir():
-        if item.is_dir():
+        try:
+            is_dir = item.is_dir()
+        except (OSError, OverflowError, ValueError) as e:
+            logger.warning(f"跳过读不到的条目 {item.name}: {e}")
+            continue
+        if is_dir:
             subdirs.append(item)
-        elif item.is_file() and item.suffix.lower() in exts:
+        elif _stat_ok(item):
             files.append(item)
     files.sort(key=natural_sort_key)
     # 子文件夹中的文件也视为有效章节
     subdirs.sort(key=natural_sort_key)
     for sub in subdirs:
         try:
-            sub_files = [f for f in sub.iterdir()
-                         if f.is_file() and f.suffix.lower() in exts]
-        except OSError:
+            sub_files = [f for f in sub.iterdir() if _stat_ok(f)]
+        except (OSError, OverflowError, ValueError):
             logger.warning(f"无法访问子文件夹: {sub.name}")
             continue
         sub_files.sort(key=natural_sort_key)
