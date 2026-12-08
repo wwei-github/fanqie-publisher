@@ -5377,71 +5377,213 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
     return None
 
 
-async def prepare_target_volume(page, book_id: str, volume_name: str,
-                                volume_id: str = "") -> tuple[bool, str]:
-    """进编辑器**之前**把平台切到目标卷。返回 (ok, 说明)。
+# 新建章节页（/publish/）左上角的分卷选择器。
+#
+# 2026-12 用户实测给出关键信息：**新建章节页自己就有分卷选择器**，可以让新章
+# 直接建到指定卷。这比「先去章节管理页切卷、再进新建页」可靠得多——实测
+# 那条路走不通：管理页切到第二卷后，进入新建页又变回第一卷（新建页不继承）。
+#
+# 选择器做多重兜底：平台改版时 class 会变，但「左上角那个分卷下拉」这个位置
+# 与文案相对稳定。逐个尝试，命中即用。
+_EDITOR_VOLUME_SELECTORS = [
+    ".chapter-select-left .serial-select.byte-select:not(.chapter-status-select)",
+    ".serial-select.byte-select:not(.chapter-status-select)",
+    ".byte-select:not(.chapter-status-select)",
+]
 
-    为什么必须在建章之前做（2026-12 用户实测）：
+_EDITOR_VOLUME_JS = r"""async (targetText) => {
+    // 在新建章节页找到分卷下拉，读取当前值/全部选项；targetText 非空则切换。
+    const sels = %SELECTORS%;
+    let el = null;
+    for (const s of sels) {
+        const cand = document.querySelector(s);
+        if (cand) { el = cand; break; }
+    }
+    if (!el) return {ok: false, why: '找不到分卷下拉'};
 
-    平台的新建章节页**没有卷选择器**——新章进哪一卷，取决于章节管理页当前
-    停在/选中的那一卷（也就是平台的默认卷）。用户建了两卷，上传第二卷的章，
-    结果全进了**第一卷**：因为管理页默认停在卷一。
+    const readCurrent = () => {
+        const v = el.querySelector('.byte-select-view-value, .byte-select-view');
+        return v ? v.textContent.trim() : '';
+    };
+    const current = readCurrent();
 
-    AGENTS.md 与 README 里「新建的章一律追加到全书末尾」这句，在这个场景下
-    是错的——它描述的是单卷书。多卷书里，新章进的是**当前选中的卷**。
+    if (!targetText) {
+        el.click();
+        await new Promise(r => setTimeout(r, 400));
+        const opts = [...document.querySelectorAll(
+            '.byte-select-option.chapter-select-option, .byte-select-option')]
+            .map(o => o.textContent.trim()).filter(Boolean);
+        el.click();
+        await new Promise(r => setTimeout(r, 200));
+        return {ok: true, current: current, volumes: opts};
+    }
 
-    所以流程必须是：先导航到章节管理页 → 切到目标卷 → 再进新建页。
-    切卷失败就中止：与其把整卷建到错误的地方（卷归属发完就改不回来），
-    不如什么都不做。
+    if (current === targetText) return {ok: true, current: current, already: true};
+
+    el.click();
+    await new Promise(r => setTimeout(r, 500));
+    for (const opt of document.querySelectorAll(
+            '.byte-select-option.chapter-select-option, .byte-select-option')) {
+        if (opt.textContent.trim() === targetText) {
+            opt.click();
+            await new Promise(r => setTimeout(r, 900));
+            return {ok: true, current: readCurrent(), switched: true};
+        }
+    }
+    el.click();
+    await new Promise(r => setTimeout(r, 200));
+    return {ok: false, why: '选项里没有「' + targetText + '」', current: current};
+}"""
+
+
+async def editor_volume_info(page) -> dict:
+    """读新建章节页的分卷选择器：{ok, current, volumes}。"""
+    js = _EDITOR_VOLUME_JS.replace(
+        "%SELECTORS%", repr(_EDITOR_VOLUME_SELECTORS))
+    try:
+        return await page.evaluate(js, "")
+    except Exception as e:
+        return {"ok": False, "why": str(e), "current": "", "volumes": []}
+
+
+async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
+    """在**新建章节页**把分卷切到 display_name（平台显示原文）。
+
+    返回 (ok, 说明)。
+
+    为什么要在编辑器页切，而不是先切章节管理页（2026-12 用户实测）：
+    用户在章节管理页切到第二卷后，进入新建章节页**又变回第一卷**——新建页
+    不继承管理页的选择。而新建页自己的左上角就有分卷下拉，直接在这里切
+    才是唯一可靠的路径。
+
+    切换后必须回读确认：platform 的下拉点击后可能异步刷新，也可能点了没生效。
     """
-    if not volume_name:
-        return True, ""      # 单卷书或没指定卷：沿用平台当前卷
+    js = _EDITOR_VOLUME_JS.replace(
+        "%SELECTORS%", repr(_EDITOR_VOLUME_SELECTORS))
+    try:
+        res = await page.evaluate(js, display_name)
+    except Exception as e:
+        return False, f"切换分卷时出错：{e}"
+    if not res.get("ok"):
+        return False, str(res.get("why") or "切换分卷失败")
+    now = res.get("current") or ""
+    if now and now != display_name:
+        return False, (f"切换后分卷显示为「{now}」，不是目标「{display_name}」")
+    if res.get("already"):
+        logger.info(f"  新建页已在卷「{display_name}」")
+    else:
+        logger.info(f"  已在新建页切到卷「{display_name}」")
+    return True, ""
+
+
+async def resolve_platform_volume_name(page, book_id: str,
+                                       want: str) -> tuple[str | None, str]:
+    """把规范化卷名对回平台显示原文。返回 (display_name | None, 错误说明)。
+
+    只在**章节管理页**取卷列表（那里能稳定枚举），然后靠
+    resolve_volume_display_name 做双向匹配。
+
+    切卷本身**不在这里做**——见 prepare_target_volume 的说明。
+    """
     url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
     if not await goto_with_login_retry(page, url):
-        return False, "打不开章节管理页（登录可能已失效），无法切换卷。"
+        return None, "打不开章节管理页（登录可能已失效）。"
     await settle_page(page)
-
     info = await detect_volumes(page)
     vols = [v for v in (info.get("volumes") or []) if isinstance(v, dict)]
     names = [v.get("text") for v in vols]
     if not names:
-        # 拿不到卷列表：可能确是单卷书，也可能选择器失效。这里不能盲切，
-        # 但也不能当成切好了——交给调用方决定。返回 True 会让整卷落到默认卷，
-        # 所以按「未确认」处理，让上层提示。
-        logger.warning("  未能读取卷列表，无法确认当前卷——"
-                       "若平台是多卷作品，新章可能落进默认卷。")
-        return True, ""
-
-    # 关键：把「规范化卷名」对回平台**显示原文**再比。
-    # 前端传的是「百道炼长生」，平台 DOM 里是「第二卷：百道炼长生」——
-    # 直接比永远不等，工具会报「平台上找不到卷」并整批退出（2026-12 实测）。
-    display = resolve_volume_display_name(vols, volume_name)
+        return None, ("读不到平台卷列表。如果是多卷作品，"
+                      "请确认页面已加载完、分卷下拉可见。")
+    display = resolve_volume_display_name(vols, want)
     if display is None:
-        return False, (f"平台上找不到卷「{volume_name}」。"
-                       f"现有卷：{'、'.join(n for n in names if n)}")
-    if display != volume_name:
-        logger.info(f"  卷名「{volume_name}」在平台上显示为「{display}」")
+        return None, (f"平台上找不到卷「{want}」。"
+                      f"现有卷：{'、'.join(n for n in names if n)}")
+    if display != want:
+        logger.info(f"  卷名「{want}」在平台上显示为「{display}」")
+    return display, ""
 
-    current = info.get("currentVolume")
-    # 当前卷比较同样要走双向匹配：平台当前值也是显示原文。
-    cur_display = resolve_volume_display_name(vols, current) if current else None
-    if cur_display == display or current == display:
-        logger.info(f"  平台当前已在卷「{display}」")
-        return True, ""
 
-    # select_volume 只认原文精确相等，所以传 display（平台原文），不是规范化名。
-    if not await select_volume(page, display):
-        return False, f"切换到卷「{display}」失败（平台上确实有这个卷）。"
-    # 切完再确认一次：select_volume 只保证点了，不保证平台真的切过去了。
-    info2 = await detect_volumes(page)
-    now = info2.get("currentVolume")
-    vols2 = [v for v in (info2.get("volumes") or []) if isinstance(v, dict)]
-    now_display = resolve_volume_display_name(vols2, now) if now else None
-    if not (now == display or now_display == display):
-        return False, (f"切换后平台仍在卷「{now or '未知'}」，"
-                       f"不是目标卷「{display}」。")
-    logger.info(f"  已在建章前切到卷「{display}」")
-    return True, ""
+async def prepare_target_volume(page, book_id: str, volume_name: str,
+                                volume_id: str = "") -> tuple[bool, str, str]:
+    """在建章之前把**新建章节页**的分卷切到目标卷。
+
+    返回 (ok, 说明, 平台显示名)。第三个值是解析后的**平台原文卷名**——
+    后续每章重进新建页都要用它重切（新建页不继承上一次的选择）。
+
+    2026-12 用户实测给出的关键事实，修正了之前两处错误认知：
+
+    1. 平台的**新建章节页自己就有分卷选择器**（页面左上角），可以让新章
+       直接建到指定卷。之前以为新建页没有卷选择器，是错的。
+    2. 「先去章节管理页切卷、再进新建页」这条路**走不通**：管理页切到第二卷
+       后，进入新建页又变回第一卷——新建页不继承管理页的选择。
+
+    所以正确流程是：进入新建页 → 在**本页**切分卷 → 确认已切过去 → 再填正文。
+    切不过去就中止：与其把整卷建到错误的地方（卷归属发完就改不回来），
+    不如什么都不做。
+
+    本函数假定 page 已经停在新建章节页。
+    """
+    if not volume_name:
+        return True, "", ""      # 单卷书或没指定卷：沿用平台当前卷
+
+    # 先在本页读当前卷与可选项。新建页的选择器可能与管理页不同，
+    # editor_volume_info 用的是多重兜底选择器。
+    info = await editor_volume_info(page)
+    cur = (info.get("current") or "").strip()
+    opts = [str(x).strip() for x in (info.get("volumes") or []) if str(x).strip()]
+
+    if opts:
+        # 本页就能枚举选项：直接按双向匹配找到平台原文并切。
+        display = resolve_volume_display_name(
+            [{"text": o} for o in opts], volume_name)
+        if display is None:
+            return False, (f"新建页的分卷里没有「{volume_name}」。"
+                           f"可选：{'、'.join(opts)}"), ""
+    else:
+        # 本页读不到选项（选择器没命中或单卷书）：退回管理页去解析显示名，
+        # 拿到原文后再回本页切。注意这里**只取名字、不切管理页**。
+        display, why = await resolve_platform_volume_name(
+            page, book_id, volume_name)
+        if display is None:
+            return False, why, ""
+        # 解析过程把页面带到了管理页，必须回到新建页再切。
+        return await _return_to_editor_and_switch(
+            page, book_id, display, volume_name)
+
+    if cur and cur == display:
+        logger.info(f"  新建页已在卷「{display}」")
+        return True, "", display
+
+    ok, why = await switch_volume_on_editor(page, display)
+    if not ok:
+        return False, why, ""
+    # 切换后回读一次：下拉点击是异步的，也可能点了没生效。
+    info2 = await editor_volume_info(page)
+    now = (info2.get("current") or "").strip()
+    if now and now != display:
+        return False, (f"切换后新建页显示「{now}」，不是目标「{display}」。"), ""
+    logger.info(f"  已在新章页切到卷「{display}」")
+    return True, "", display
+
+
+async def _return_to_editor_and_switch(page, book_id, display, want):
+    """`resolve_platform_volume_name` 把页面带走了，这里回到编辑器再切。"""
+    url = NEW_CHAPTER_URL_TPL.format(book_id=book_id)
+    await page.goto(url)
+    try:
+        await wait_for_editor_ready(page)
+    except Exception as e:
+        return False, f"回到新建章节页失败：{e}", ""
+    ok, why = await switch_volume_on_editor(page, display)
+    if not ok:
+        return False, why, ""
+    info = await editor_volume_info(page)
+    now = (info.get("current") or "").strip()
+    if now and now != display:
+        return False, (f"切换后新建页显示「{now}」，不是目标「{display}」。"), ""
+    logger.info(f"  已在新章页切到卷「{display}」")
+    return True, "", display
 
 
 async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
@@ -5543,21 +5685,51 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
         err_tag_fn = str
     _progress = progress_cb or (lambda done, tot: None)
 
-    # **建章之前**把平台切到目标卷。平台的新建页没有卷选择器，新章进的是
-    # 章节管理页当前选中的那一卷——不先切，整卷就会落进默认卷（实测：上传
-    # 第二卷的章，全进了第一卷）。切不过去就中止，别建到错误的地方。
+    # **建章之前**把平台切到目标卷。
+    #
+    # 2026-12 用户实测纠正了两处认知：
+    #   ① 新建章节页**自己就有分卷选择器**（左上角）；
+    #   ② 「先在管理页切、再进新建页」走不通——新建页不继承管理页的选择，
+    #      进去又变回第一卷。
+    # 所以必须先**进入新建页**，再在该页切卷，切好才开跑。切不过去就中止：
+    # 与其把整卷建到错误的地方（卷归属发完就改不回来），不如什么都不做。
+    target_display = ""
     if target_volume and not is_draft:
-        vok, vwhy = await prepare_target_volume(page, book_id, target_volume)
-        if not vok:
-            logger.error(f"  ✗ 无法切到目标卷「{target_volume}」：{vwhy}")
+        def _abort_volume(why):
+            """切卷相关的任何一个致命失败：统一记账并返回终局三元组。"""
+            logger.error(f"  ✗ {why}")
             logger.error("  未创建任何章节。请确认卷名与平台上一致后重试。")
-            fail_list.append(("卷切换失败", vwhy))
-            failed += record_rest_unprocessed(
+            fail_list.append(("卷切换失败", why))
+            n = record_rest_unprocessed(
                 fail_list, parsed, 0, total, reason="目标卷切换失败，未处理")
             _progress(total, total)
-            return success, failed, fail_list
-        # 切卷会重新导航到 chapter-manage，编辑器前提不再成立
-        on_editor = False
+            return success, failed + n, fail_list
+
+        async def _to_editor():
+            """确保页面停在新建章节页。返回 (ok, 原因)。"""
+            if on_editor and "chapter-manage" not in (page.url or ""):
+                return True, ""
+            await page.goto(new_chapter_url)
+            try:
+                await wait_for_editor_ready(page)
+                return True, ""
+            except Exception as e:
+                return False, f"无法进入新建章节页：{e}"
+
+        for step in ("enter", "switch", "back"):
+            if step == "enter":
+                ok0, why0 = await _to_editor()
+            elif step == "switch":
+                ok0, why0, target_display = await prepare_target_volume(
+                    page, book_id, target_volume)
+                if not ok0:
+                    why0 = f"无法切到目标卷「{target_volume}」：{why0}"
+            else:
+                # prepare_target_volume 可能经管理页解析过卷名，页面被带走；
+                # 统一回到新建页，后面第 0 章就不用再 goto 一次。
+                ok0, why0 = await _to_editor()
+            if not ok0:
+                return _abort_volume(why0)
 
     for i in range(total):
         if cancel_check and cancel_check():
@@ -5584,13 +5756,16 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                 ok, this_draft_id, err = await draft_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     max_retries=max_retries, skip_first_goto=(i == 0 and on_editor),
-                    err_tag=err_tag_fn(i))
+                    err_tag=err_tag_fn(i),
+                    # 每章重进新建页都会重置卷选择，原语内部会重切一次。
+                    target_volume=target_display)
             else:
                 ok, err = await publish_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     schedule=schedule[i] if schedule else None,
                     use_ai=use_ai, max_retries=max_retries,
-                    skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i))
+                    skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i),
+                    target_volume=target_display)
             if not ok:
                 # 重试与失败截图都在原语里做过了，这里只记账
                 fail_list.append((f"{num_str}{title}", err))
@@ -6291,13 +6466,42 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
 # ---------------------------------------------------------------------------
 # 发布单章（CLI / GUI / tools 共用）
 # ---------------------------------------------------------------------------
+async def _ensure_volume_on_current_page(page, target_volume: str) -> None:
+    """已停在新建页时，确保卷选择是目标卷（幂等：已在目标卷立即返回）。"""
+    if not target_volume:
+        return
+    vok, vwhy = await switch_volume_on_editor(page, target_volume)
+    if not vok:
+        raise RuntimeError(f"切换到卷「{target_volume}」失败：{vwhy}")
+
+
+async def _enter_new_chapter_page(page, new_chapter_url,
+                                  target_volume: str = "") -> None:
+    """导航到新建章节页；若有目标卷，**在本页重新切一次**。
+
+    为什么每章都要切（2026-12 用户实测）：新建章节页不继承上一次的卷选择，
+    每次 goto 进来都会退回默认卷（通常是第一卷）。只切一次没用——第二章
+    就落进别的卷了。
+
+    切不过去直接抛错：这一章绝不能建到错误的卷里。
+    """
+    await page.goto(new_chapter_url)
+    await wait_for_editor_ready(page)
+    await _ensure_volume_on_current_page(page, target_volume)
+
+
 async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content,
                               *, schedule=None, use_ai=False, max_retries=2,
-                              skip_first_goto=False, err_tag=None):
+                              skip_first_goto=False, err_tag=None,
+                              target_volume: str = ""):
     """新建并发布单章（schedule=(日期,时间) 走定时发布，否则立即发布）。
 
     与 edit_one_chapter 对称的原语: 一个负责"改已有章"，一个负责"发新章"，
     CLI 上传、GUI 上传、tools/keep_ahead 续排都调这里，不各写一遍循环。
+
+    target_volume: 平台显示原文的卷名。**每章都要重切**——本函数每次
+    goto 到新建页，而新建页不继承上一次的卷选择，会退回默认卷（2026-12
+    用户实测：管理页切到第二卷，进新建页又变回第一卷）。只切一次没用。
 
     返回 (是否成功, 最后一次错误信息)。DailyLimitReached 直接向上抛——
     本章重试无意义（字数不会变），该由上层中止整批并记录剩余章节。
@@ -6310,9 +6514,12 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
     for attempt in range(1, max_retries + 2):
         try:
             # 首章首次可复用当前页面，其余情况都要导航到干净的新建页
-            if not (skip_first_goto and attempt == 1):
-                await page.goto(new_chapter_url)
-                await wait_for_editor_ready(page)
+            if skip_first_goto and attempt == 1:
+                # 复用页面也要确认卷对：调用方可能刚在这页切过，
+                # 不确定时重切一次是幂等的（已在目标卷会立即返回）。
+                await _ensure_volume_on_current_page(page, target_volume)
+            else:
+                await _enter_new_chapter_page(page, new_chapter_url, target_volume)
             await fill_chapter(page, chapter_num, title, content)
             if schedule:
                 date_str, time_str = schedule
@@ -6332,7 +6539,8 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
 
 
 async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
-                            *, max_retries=2, skip_first_goto=False, err_tag=None):
+                            *, max_retries=2, skip_first_goto=False, err_tag=None,
+                            target_volume: str = ""):
     """存草稿单章。返回 (是否成功, 草稿ID或None, 最后错误)。
 
     **同一章要连存两次**: 番茄会把连续两次"新建章存草稿"并到同一个草稿槽
@@ -6346,14 +6554,15 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
     last_err = ""
     for attempt in range(1, max_retries + 2):
         try:
-            if not (skip_first_goto and attempt == 1):
-                await page.goto(new_chapter_url)
-                await wait_for_editor_ready(page)
+            if skip_first_goto and attempt == 1:
+                await _ensure_volume_on_current_page(page, target_volume)
+            else:
+                await _enter_new_chapter_page(page, new_chapter_url, target_volume)
             await fill_chapter(page, chapter_num, title, content)
             await save_draft(page)
-            # 第二次: 占满本章自己的槽（见上）
-            await page.goto(new_chapter_url)
-            await wait_for_editor_ready(page)
+            # 第二次: 占满本章自己的槽（见上）。重进页面会重置卷选择，
+            # 所以这里也要走带切卷的入口。
+            await _enter_new_chapter_page(page, new_chapter_url, target_volume)
             await fill_chapter(page, chapter_num, title, content)
             await save_draft(page)
             draft_id = _extract_draft_id(page.url)
