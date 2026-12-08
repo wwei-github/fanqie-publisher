@@ -1115,11 +1115,24 @@ _VOLUME_PREFIX_PATTERNS = (
     re.compile(r"^volume[\s_\-]*\d+[\s_\-]*", re.IGNORECASE),
 )
 
-# 卷文件里「一章开始」的判断：行首 `# ` 之后必须能识别出章号。
-# 只认 `# `（一级标题），不认 `## `/`### `——后者在正文里太常见（场景/小节），
-# 把它们当分章会把一章切成碎片。这与 parse_md_file「正文中部的 # 属正文」
-# 的既有契约（tests/test_parse_heading_position.py:39-49）是同一个道理。
-_VOLUME_CHAPTER_LINE_RE = re.compile(r"^\s{0,3}#\s+(.+?)\s*$")
+# 卷文件里「一章开始」的判断：任意级别的 Markdown 标题，**只要其文字能
+# 识别出章号**，才算新的一章。
+#
+# 为什么不能只认 `# `（一级标题）：2026-12 实测用户的真实卷文件长这样——
+#
+#     # 《百家争鸣：我在大世争渡》 第一卷：青萍起微末（第1—60章）
+#     # 雪柳旧事篇
+#     ## 第一章 朔风雪夜，残刀试锋
+#     ## 第二章 醉鬼掌柜与半卷旧法
+#
+# 作者的层级用法是「# = 卷名/篇名，## = 章」。只认一级标题的旧规则会把
+# 整卷当成一章（13152 行 → 1 章），而且 `# 雪柳旧事篇` 还会被误判成章。
+#
+# 反过来，放开到所有级别也不会把正文切碎：真正的护栏是「标题文字里必须
+# 有可识别的章号」（见 parse_volume_file 里对 _extract_chapter_num 的调用）。
+# `### 场景二` 认不出章号，仍然是正文——这与 parse_md_file「正文中部的 #
+# 属正文」的既有契约（tests/test_parse_heading_position.py:39-49）一致。
+_VOLUME_CHAPTER_LINE_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
 def natural_sort_key(path: Path):
@@ -1360,13 +1373,15 @@ def parse_volume_file(fp: Path) -> tuple:
     for ln in lines:
         m = _VOLUME_CHAPTER_LINE_RE.match(ln)
         if m:
-            heading_text = m.group(1)
+            # group(1) 是井号串，group(2) 才是标题文字
+            heading_text = m.group(2)
             num = _extract_chapter_num(heading_text)
             if num is not None:
                 current = [num, heading_text, []]
                 blocks.append(current)
                 continue
-            # `# 场景二` 之类：认不出章号的标题行，是正文，不是分章
+            # `# 雪柳旧事篇` / `### 场景二` 之类：认不出章号的标题行属于正文，
+            # 不切章。卷名/篇名就靠这一条留在正文或卷首语里。
         if current is None:
             preamble.append(ln)
         else:
@@ -1388,14 +1403,31 @@ def parse_volume_file(fp: Path) -> tuple:
     for idx, (num, heading_text, body_lines) in enumerate(blocks):
         body = "\n".join(body_lines).strip()
         if idx == 0 and preamble:
-            lead = "\n".join(preamble).strip()
+            # 卷首语并入第一章正文**开头**而不是丢掉：用户在卷首写的引子
+            # 不能无声消失。但**纯标题行要剔掉**——真实卷文件的开头常是
+            #
+            #     # 《百家争鸣：我在大世争渡》 第一卷：青萍起微末（第1—60章）
+            #     # 雪柳旧事篇
+            #
+            # 这些是书名/卷名/篇名的分节标题，不是正文。原样并进第一章，
+            # 读者会在正文里看到 `# 《…》` 这种行。
+            lead_lines = []
+            dropped = 0
+            for ln in preamble:
+                if _VOLUME_CHAPTER_LINE_RE.match(ln):
+                    dropped += 1        # 卷名/篇名这类标题行：不进正文
+                    continue
+                lead_lines.append(ln)
+            lead = "\n".join(lead_lines).strip()
             if lead:
-                # 卷首语并入第一章正文**开头**而不是丢掉。丢掉的话，用户
-                # 写在卷首的那段引子会无声消失——发布出去少一截。
                 body = (lead + "\n\n" + body).strip() if body else lead
                 problems.append(
-                    f"{fp.name}: 第一个 `# 第N章` 之前有 {len(lead)} 字卷首内容，"
+                    f"{fp.name}: 第一个章标题之前有 {len(lead)} 字卷首内容，"
                     f"已并入第 {num} 章正文开头。")
+            if dropped:
+                problems.append(
+                    f"{fp.name}: 卷首有 {dropped} 行标题（书名/卷名/篇名）"
+                    f"未并入正文，只作为结构标记。")
         title = _strip_chapter_prefix(heading_text) or heading_text
         n_int = int(num)
         if n_int in seen:

@@ -86,6 +86,41 @@ check("第一章正文含自己的内容", "正文一" in items[0][2])
 check("卷首语不会跑到第二章", "卷首语" not in items[1][2])
 check("有卷首语的提示", any("卷首" in x for x in probs), str(probs))
 
+print("== 真实卷文件：`#` 是卷名/篇名，`##` 才是章（2026-12 实测） ==")
+# 用户的实际文件长这样。旧规则只认 `# `，结果整卷 13152 行被当成 1 章，
+# 而 `# 雪柳旧事篇` 还会被误判成章。必须按「标题文字里有没有章号」判断，
+# 而不是按标题级别。
+p_real = write(tmp, "第八卷 真实结构.md", """# 《某书》 第八卷（第1—3章）
+
+# 上篇名
+
+## 第一章 开端
+
+正文一。
+
+## 第二章 转折
+
+正文二。
+
+### 场景二
+
+这是正文里的小节标题，认不出章号，不该切章。
+
+## 第三章 收束
+
+正文三。
+""")
+_, items_r, probs_r = fu.parse_volume_file(p_real)
+check("按 ## 拆出 3 章", len(items_r) == 3, str(len(items_r)))
+check("章号 1,2,3", [i[0] for i in items_r] == ["1", "2", "3"],
+      str([i[0] for i in items_r]))
+check("标题正确", items_r[0][1] == "开端", items_r[0][1])
+check("`# 上篇名` 没被当成章", all(i[1] != "上篇名" for i in items_r))
+check("`### 场景二` 留在正文里", "场景二" in items_r[1][2], items_r[1][2][:40])
+check("卷名/篇名这类标题行不进正文",
+      "# 《某书》" not in items_r[0][2] and "# 上篇名" not in items_r[0][2],
+      items_r[0][2][:60])
+
 print("== 正文中的 `#` 不得被当成新章（核心不变量） ==")
 p2 = write(tmp, "第二卷 逆流.md", """# 第201章 出发
 
