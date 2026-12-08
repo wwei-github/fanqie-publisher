@@ -163,13 +163,18 @@ check("批次在建章前调用它",
       "切卷必须在主循环（建章）之前")
 check("切卷失败会中止而不是继续",
       "无法切到目标卷" in _src)
-check("切换后会回读确认当前卷",
-      "切换后新建页显示" in _src)
-check("新建页自己有卷选择器（不绕管理页）",
-      "editor_volume_info" in _src and "switch_volume_on_editor" in _src)
+check("新建页用「分卷弹窗」切（不是下拉框）",
+      "_EDITOR_VOLUME_DIALOG_JS" in _src and "open_volume_dialog" in _src)
+check("切换后回读左上角的卷名确认",
+      "editor_current_volume" in _src and "切换后页面显示" in _src,
+      "读不到当前卷时必须报错，不能当作切好了")
+check("读不到卷名时不当作成功",
+      "读不到当前卷名" in _src)
 check("每章重进新建页都会重切（否则整卷落默认卷）",
       "_enter_new_chapter_page" in _src and
       "_ensure_volume_on_current_page" in _src)
+check("弹窗里能找到「新建分卷」入口的线索",
+      "新建分卷" in _src)
 
 print("== 执行时只解析选中的那一卷 ==")
 a3 = bridge.Api()

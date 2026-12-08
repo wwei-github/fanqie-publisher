@@ -5377,103 +5377,211 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
     return None
 
 
-# 新建章节页（/publish/）左上角的分卷选择器。
+# 新建章节页（/publish/）左上角的分卷选择。
 #
-# 2026-12 用户实测给出关键信息：**新建章节页自己就有分卷选择器**，可以让新章
-# 直接建到指定卷。这比「先去章节管理页切卷、再进新建页」可靠得多——实测
-# 那条路走不通：管理页切到第二卷后，进入新建页又变回第一卷（新建页不继承）。
+# 2026-12 用户截图实测：**它不是下拉框，是弹窗**。
+#   点页面左上角的「《书名》 第一卷：青萍起微末 ▾」
+#     → 弹出标题为「分卷」的对话框
+#     → 里面是卷名列表（当前卷用橙色高亮）
+#     → 选中目标卷 → 点右下角「确定」
+#   弹窗左下角还有个「＋ 新建分卷」——建卷入口就在这里。
 #
-# 选择器做多重兜底：平台改版时 class 会变，但「左上角那个分卷下拉」这个位置
-# 与文案相对稳定。逐个尝试，命中即用。
-_EDITOR_VOLUME_SELECTORS = [
-    ".chapter-select-left .serial-select.byte-select:not(.chapter-status-select)",
-    ".serial-select.byte-select:not(.chapter-status-select)",
-    ".byte-select:not(.chapter-status-select)",
-]
-
-_EDITOR_VOLUME_JS = r"""async (targetText) => {
-    // 在新建章节页找到分卷下拉，读取当前值/全部选项；targetText 非空则切换。
-    const sels = %SELECTORS%;
-    let el = null;
-    for (const s of sels) {
-        const cand = document.querySelector(s);
-        if (cand) { el = cand; break; }
-    }
-    if (!el) return {ok: false, why: '找不到分卷下拉'};
-
-    const readCurrent = () => {
-        const v = el.querySelector('.byte-select-view-value, .byte-select-view');
-        return v ? v.textContent.trim() : '';
-    };
-    const current = readCurrent();
-
-    if (!targetText) {
-        el.click();
-        await new Promise(r => setTimeout(r, 400));
-        const opts = [...document.querySelectorAll(
-            '.byte-select-option.chapter-select-option, .byte-select-option')]
-            .map(o => o.textContent.trim()).filter(Boolean);
-        el.click();
-        await new Promise(r => setTimeout(r, 200));
-        return {ok: true, current: current, volumes: opts};
-    }
-
-    if (current === targetText) return {ok: true, current: current, already: true};
-
-    el.click();
-    await new Promise(r => setTimeout(r, 500));
-    for (const opt of document.querySelectorAll(
-            '.byte-select-option.chapter-select-option, .byte-select-option')) {
-        if (opt.textContent.trim() === targetText) {
-            opt.click();
-            await new Promise(r => setTimeout(r, 900));
-            return {ok: true, current: readCurrent(), switched: true};
+# 早先按 `.byte-select` 下拉去写，是错的（那是章节管理页的结构），
+# 在新建页一个都命中不了，于是报「找不到分卷下拉」。
+_EDITOR_VOLUME_TRIGGER_JS = r"""() => {
+    // 定位左上角那颗显示「书名 · 卷名 ▾」的按钮。
+    // 按文案特征找，而不是靠 class：class 会随平台改版变，
+    // 而「书名 + 第N卷」这种文案结构相对稳定。
+    const cands = [...document.querySelectorAll(
+        'button, [role="button"], .arco-trigger, [class*="select"], [class*="chapter"]')];
+    for (const el of cands) {
+        const t = (el.textContent || '').trim();
+        if (!t || t.length > 120) continue;
+        // 形如「xxx 第一卷：yyy」/「xxx 第2卷 yyy」
+        if (/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) {
+            // 取最内层可点元素，避免点到包住整页的容器
+            if (el.querySelector('button, [role="button"]')) continue;
+            return {found: true, text: t};
         }
     }
-    el.click();
-    await new Promise(r => setTimeout(r, 200));
-    return {ok: false, why: '选项里没有「' + targetText + '」', current: current};
+    return {found: false};
+}"""
+
+_EDITOR_VOLUME_DIALOG_JS = r"""async (targetText) => {
+    // 分卷弹窗：读选项 / 选中目标卷。
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // 找标题为「分卷」的可见弹窗
+    const findDialog = () => {
+        const modals = [...document.querySelectorAll(
+            '.arco-modal, .byte-modal, [role="dialog"]')];
+        for (const m of modals) {
+            const t = (m.textContent || '').trim();
+            if (t.startsWith('分卷') || /^分卷[\s\S]{0,40}新建分卷/.test(t)) return m;
+        }
+        // 兜底：含「新建分卷」的那一层
+        for (const m of modals) {
+            if ((m.textContent || '').includes('新建分卷')) return m;
+        }
+        return null;
+    };
+
+    const dlg = findDialog();
+    if (!dlg) return {ok: false, why: '没弹出「分卷」对话框'};
+
+    // 选项：对话框里每行的文本，排除「新建分卷 / 取消 / 确定」
+    const rows = [...dlg.querySelectorAll(
+        '[class*="item"], [class*="option"], li, .arco-radio, label, div')]
+        .filter(el => {
+            const t = (el.textContent || '').trim();
+            if (!t || t.length > 80) return false;
+            if (/^(取消|确定|新建分卷|分卷)$/.test(t)) return false;
+            if (t.includes('新建分卷')) return false;
+            if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷|[一-龥]{2,}/.test(t)) return false;
+            // 只取最内层，避免父容器把整份列表文本聚起来
+            return el.querySelectorAll('*').length === 0
+                || (el.children.length === 0);
+        })
+        .map(el => (el.textContent || '').trim());
+    const options = [...new Set(rows)];
+
+    if (!targetText) {
+        // 只读：直接关掉
+        const closeBtn = dlg.querySelector('.arco-modal-close-icon, [class*="close"]');
+        if (closeBtn) closeBtn.click();
+        return {ok: true, options: options};
+    }
+
+    // 选中目标卷：点那一行（平台用点击即选中，橙色高亮）
+    let picked = false;
+    for (const el of dlg.querySelectorAll('*')) {
+        if (el.children.length) continue;
+        const t = (el.textContent || '').trim();
+        if (t === targetText) {
+            (el.closest('li, [class*="item"], [class*="option"]') || el).click();
+            picked = true;
+            break;
+        }
+    }
+    if (!picked) {
+        const closeBtn = dlg.querySelector('.arco-modal-close-icon, [class*="close"]');
+        if (closeBtn) closeBtn.click();
+        return {ok: false, why: '选项里没有「' + targetText + '」，可选：' + options.join('、')};
+    }
+    await sleep(250);
+
+    // 点「确定」
+    let confirmed = false;
+    for (const b of dlg.querySelectorAll('button')) {
+        const t = (b.textContent || '').trim();
+        if (t === '确定' || t === '确认') { b.click(); confirmed = true; break; }
+    }
+    if (!confirmed) return {ok: false, why: '分卷弹窗里找不到「确定」'};
+    await sleep(700);
+    return {ok: true, switched: true, options: options};
+}"""
+
+_EDITOR_VOLUME_READ_JS = r"""() => {
+    // 读当前选中的卷名：左上角那颗按钮的文案里就有（形如「书名 第一卷：xxx」）
+    const cands = [...document.querySelectorAll('button, [role="button"], span, div')];
+    for (const el of cands) {
+        const t = (el.textContent || '').trim();
+        if (!t || t.length > 120) continue;
+        const m = t.match(/第\s*[0-9一二三四五六七八九十百]+\s*卷[：:\s]*[^\s▾]*/);
+        if (m && el.children.length <= 2) return t;
+    }
+    return '';
 }"""
 
 
-async def editor_volume_info(page) -> dict:
-    """读新建章节页的分卷选择器：{ok, current, volumes}。"""
-    js = _EDITOR_VOLUME_JS.replace(
-        "%SELECTORS%", repr(_EDITOR_VOLUME_SELECTORS))
+async def editor_current_volume(page) -> str:
+    """读新建章节页当前所在的卷（左上角按钮文案，形如「书名 第一卷：xxx」）。
+
+    读不到返回空串——调用方不能用空串当「已在目标卷」，那会误判成切好了。
+    """
     try:
-        return await page.evaluate(js, "")
+        return (await page.evaluate(_EDITOR_VOLUME_READ_JS)) or ""
+    except Exception:
+        return ""
+
+
+async def open_volume_dialog(page) -> tuple[bool, str]:
+    """点左上角那颗分卷按钮，打开「分卷」弹窗。返回 (ok, 说明)。"""
+    try:
+        trig = await page.evaluate(_EDITOR_VOLUME_TRIGGER_JS)
     except Exception as e:
-        return {"ok": False, "why": str(e), "current": "", "volumes": []}
+        return False, f"查找分卷按钮失败：{e}"
+    if not trig.get("found"):
+        return False, "新建章节页左上角没找到分卷按钮（页面上没有「第N卷」字样的可点元素）"
+    # 用文案精确点击那颗按钮：evaluate 里返回的元素没法直接 click，
+    # 交给 Playwright 按可见文本点。
+    txt = trig.get("text") or ""
+    try:
+        loc = page.locator(f"text={txt}").first
+        if await loc.count() > 0:
+            await loc.click(timeout=5000)
+        else:
+            return False, f"分卷按钮「{txt[:30]}」不可点击"
+    except Exception as e:
+        return False, f"点击分卷按钮失败：{e}"
+    await page.wait_for_timeout(600)
+    return True, ""
 
 
 async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
-    """在**新建章节页**把分卷切到 display_name（平台显示原文）。
+    """在**新建章节页**把分卷切到 display_name（平台显示原文）。返回 (ok, 说明)。
 
-    返回 (ok, 说明)。
+    平台的交互（2026-12 用户截图确认，不是下拉框）：
+      点左上角「《书名》 第N卷：xxx ▾」→ 弹出「分卷」对话框
+      → 点目标卷那一行 → 点右下角「确定」→ 关闭
 
-    为什么要在编辑器页切，而不是先切章节管理页（2026-12 用户实测）：
+    为什么必须在编辑器页切、而不是先切章节管理页：
     用户在章节管理页切到第二卷后，进入新建章节页**又变回第一卷**——新建页
-    不继承管理页的选择。而新建页自己的左上角就有分卷下拉，直接在这里切
-    才是唯一可靠的路径。
+    不继承管理页的选择。
 
-    切换后必须回读确认：platform 的下拉点击后可能异步刷新，也可能点了没生效。
+    切换后回读左上角按钮文案确认。读不到时**不当作成功**：那会让整卷静默
+    落进默认卷，而卷归属发完就改不回来。
     """
-    js = _EDITOR_VOLUME_JS.replace(
-        "%SELECTORS%", repr(_EDITOR_VOLUME_SELECTORS))
+    # 已在目标卷就不用折腾弹窗（每次重进页面会重置，所以这里通常不会命中）
+    cur = await editor_current_volume(page)
+    if cur and display_name and display_name in cur:
+        logger.info(f"  新建页已在卷「{display_name}」")
+        return True, ""
+
+    ok, why = await open_volume_dialog(page)
+    if not ok:
+        return False, why
+
     try:
-        res = await page.evaluate(js, display_name)
+        res = await page.evaluate(_EDITOR_VOLUME_DIALOG_JS, display_name)
     except Exception as e:
-        return False, f"切换分卷时出错：{e}"
+        return False, f"操作分卷弹窗失败：{e}"
     if not res.get("ok"):
         return False, str(res.get("why") or "切换分卷失败")
-    now = res.get("current") or ""
-    if now and now != display_name:
-        return False, (f"切换后分卷显示为「{now}」，不是目标「{display_name}」")
-    if res.get("already"):
-        logger.info(f"  新建页已在卷「{display_name}」")
-    else:
-        logger.info(f"  已在新建页切到卷「{display_name}」")
+
+    await page.wait_for_timeout(500)
+    now = await editor_current_volume(page)
+    if not now:
+        # 读不到当前卷：不能说「切好了」。宁可报错让用户看一眼，
+        # 也不能让整卷静默落进默认卷。
+        return False, ("切换后读不到当前卷名，无法确认已切到"
+                       f"「{display_name}」。请检查页面是否正常加载。")
+    if display_name not in now:
+        return False, f"切换后页面显示「{now}」，不是目标「{display_name}」。"
+    logger.info(f"  已在新建页切到卷「{display_name}」")
     return True, ""
+
+
+async def volume_options_on_editor(page) -> list[str]:
+    """打开分卷弹窗读一遍可选卷名，然后关掉。读不到返回空列表。"""
+    ok, _why = await open_volume_dialog(page)
+    if not ok:
+        return []
+    try:
+        res = await page.evaluate(_EDITOR_VOLUME_DIALOG_JS, "")
+    except Exception:
+        return []
+    return [str(x) for x in (res.get("options") or []) if str(x).strip()]
 
 
 async def resolve_platform_volume_name(page, book_id: str,
@@ -5527,43 +5635,28 @@ async def prepare_target_volume(page, book_id: str, volume_name: str,
     if not volume_name:
         return True, "", ""      # 单卷书或没指定卷：沿用平台当前卷
 
-    # 先在本页读当前卷与可选项。新建页的选择器可能与管理页不同，
-    # editor_volume_info 用的是多重兜底选择器。
-    info = await editor_volume_info(page)
-    cur = (info.get("current") or "").strip()
-    opts = [str(x).strip() for x in (info.get("volumes") or []) if str(x).strip()]
-
+    # 打开分卷弹窗读一次可选项，把「规范化卷名」对回平台显示原文。
+    # 弹窗是唯一可靠的枚举来源（左上角按钮只显示当前卷）。
+    opts = await volume_options_on_editor(page)
     if opts:
-        # 本页就能枚举选项：直接按双向匹配找到平台原文并切。
         display = resolve_volume_display_name(
             [{"text": o} for o in opts], volume_name)
         if display is None:
-            return False, (f"新建页的分卷里没有「{volume_name}」。"
+            return False, (f"平台的分卷列表里没有「{volume_name}」。"
                            f"可选：{'、'.join(opts)}"), ""
     else:
-        # 本页读不到选项（选择器没命中或单卷书）：退回管理页去解析显示名，
-        # 拿到原文后再回本页切。注意这里**只取名字、不切管理页**。
+        # 读不到弹窗选项：退回章节管理页解析显示名（只取名字，不切管理页），
+        # 解析完再回新建页切。
         display, why = await resolve_platform_volume_name(
             page, book_id, volume_name)
         if display is None:
             return False, why, ""
-        # 解析过程把页面带到了管理页，必须回到新建页再切。
         return await _return_to_editor_and_switch(
             page, book_id, display, volume_name)
-
-    if cur and cur == display:
-        logger.info(f"  新建页已在卷「{display}」")
-        return True, "", display
 
     ok, why = await switch_volume_on_editor(page, display)
     if not ok:
         return False, why, ""
-    # 切换后回读一次：下拉点击是异步的，也可能点了没生效。
-    info2 = await editor_volume_info(page)
-    now = (info2.get("current") or "").strip()
-    if now and now != display:
-        return False, (f"切换后新建页显示「{now}」，不是目标「{display}」。"), ""
-    logger.info(f"  已在新章页切到卷「{display}」")
     return True, "", display
 
 
@@ -5575,14 +5668,10 @@ async def _return_to_editor_and_switch(page, book_id, display, want):
         await wait_for_editor_ready(page)
     except Exception as e:
         return False, f"回到新建章节页失败：{e}", ""
+    # 切换与回读确认都在 switch_volume_on_editor 里做，不重复实现。
     ok, why = await switch_volume_on_editor(page, display)
     if not ok:
         return False, why, ""
-    info = await editor_volume_info(page)
-    now = (info.get("current") or "").strip()
-    if now and now != display:
-        return False, (f"切换后新建页显示「{now}」，不是目标「{display}」。"), ""
-    logger.info(f"  已在新章页切到卷「{display}」")
     return True, "", display
 
 
