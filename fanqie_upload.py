@@ -5388,90 +5388,110 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
 #
 # 早先按 `.byte-select` 下拉去写，是错的（那是章节管理页的结构），
 # 在新建页一个都命中不了，于是报「找不到分卷下拉」。
-_EDITOR_VOLUME_DIALOG_JS = r"""async (targetText) => {
-    // 分卷弹窗：读选项 / 选中目标卷。
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-    // 找标题为「分卷」的可见弹窗
+# 分卷弹窗的「结构化查询」：只返回元素信息与**屏幕坐标**，不在这里点。
+# 点击一律交给 Playwright 的 page.mouse.click()——JS 里合成的事件不受信任，
+# React/平台交互会忽略（2026-12 实测：弹窗能打开，但选了卷后点确定无效）。
+_VOLUME_DIALOG_QUERY_JS = r"""() => {
     const findDialog = () => {
         const modals = [...document.querySelectorAll(
             '.arco-modal, .byte-modal, [role="dialog"]')];
         for (const m of modals) {
             const t = (m.textContent || '').trim();
-            if (t.startsWith('分卷') || /^分卷[\s\S]{0,40}新建分卷/.test(t)) return m;
-        }
-        // 兜底：含「新建分卷」的那一层
-        for (const m of modals) {
-            if ((m.textContent || '').includes('新建分卷')) return m;
+            if (t.includes('新建分卷')) return m;
         }
         return null;
     };
-
     const dlg = findDialog();
-    if (!dlg) return {ok: false, why: '没弹出「分卷」对话框'};
+    if (!dlg) return {open: false};
 
-    // 选项：对话框里每行的文本，排除「新建分卷 / 取消 / 确定」
-    const rows = [...dlg.querySelectorAll(
-        '[class*="item"], [class*="option"], li, .arco-radio, label, div')]
-        .filter(el => {
-            const t = (el.textContent || '').trim();
-            if (!t || t.length > 80) return false;
-            if (/^(取消|确定|新建分卷|分卷)$/.test(t)) return false;
-            if (t.includes('新建分卷')) return false;
-            if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷|[一-龥]{2,}/.test(t)) return false;
-            // 只取最内层，避免父容器把整份列表文本聚起来
-            return el.querySelectorAll('*').length === 0
-                || (el.children.length === 0);
-        })
-        .map(el => (el.textContent || '').trim());
-    const options = [...new Set(rows)];
-
-    if (!targetText) {
-        // 只读：直接关掉
-        const closeBtn = dlg.querySelector('.arco-modal-close-icon, [class*="close"]');
-        if (closeBtn) closeBtn.click();
-        return {ok: true, options: options};
+    // 每个卷名行：找到文字最内层元素，然后上溯到"整行"（同一行的容器）
+    const rows = [];
+    const seen = new Set();
+    for (const el of dlg.querySelectorAll('*')) {
+        const t = (el.textContent || '').trim();
+        if (!t || t.length > 80) continue;
+        if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
+        // 只要最内层：它的父元素不该也只有这段文本
+        if (el.querySelector('*') && el.children.length > 0) continue;
+        // 上溯到一个宽度明显大于文字、且在同一行里的容器（整行可点）
+        let row = el;
+        for (let i = 0; i < 4 && row.parentElement; i++) {
+            const pr = row.parentElement.getBoundingClientRect();
+            const rr = row.getBoundingClientRect();
+            // 父容器明显更宽 => 它就是"整行"
+            if (pr.width > rr.width * 1.5 && pr.height < 80) row = row.parentElement;
+            else break;
+        }
+        const r = row.getBoundingClientRect();
+        if (r.width < 10 || r.height < 10) continue;
+        const key = t + '@' + Math.round(r.y);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({
+            text: t,
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
+            rect: [Math.round(r.x), Math.round(r.y),
+                   Math.round(r.width), Math.round(r.height)],
+            // 已选中？看这行的样式：截图里选中行是灰底 + 橙色文字
+            cls: (row.className || '').toString().slice(0, 80),
+            color: getComputedStyle(el).color,
+            bg: getComputedStyle(row).backgroundColor,
+            hasActions: !!row.querySelector(
+                'svg, [class*="delete"], [class*="edit"], [class*="icon"]'),
+        });
     }
 
-    // 选中目标卷：点那一行（平台用点击即选中，橙色高亮）
-    let picked = false;
-    for (const el of dlg.querySelectorAll('*')) {
-        if (el.children.length) continue;
-        const t = (el.textContent || '').trim();
-        if (t === targetText) {
-            (el.closest('li, [class*="item"], [class*="option"]') || el).click();
-            picked = true;
+    // 「确定」按钮坐标
+    let okBtn = null;
+    for (const b of dlg.querySelectorAll('button')) {
+        const t = (b.textContent || '').trim();
+        if (t !== '确定' && t !== '确认') continue;
+        const r = b.getBoundingClientRect();
+        if (r.width < 5) continue;
+        okBtn = {x: Math.round(r.left + r.width / 2),
+                 y: Math.round(r.top + r.height / 2)};
+        break;
+    }
+
+    // 右上角关闭按钮（只读探测时用）
+    let closeBtn = null;
+    for (const c of dlg.querySelectorAll(
+            '.arco-modal-close-icon, [class*="close"], button')) {
+        const r = c.getBoundingClientRect();
+        if (r.width < 5) continue;
+        const t = (c.textContent || '').trim();
+        if (t === '取消') {
+            closeBtn = {x: Math.round(r.left + r.width / 2),
+                        y: Math.round(r.top + r.height / 2)};
             break;
         }
     }
-    if (!picked) {
-        const closeBtn = dlg.querySelector('.arco-modal-close-icon, [class*="close"]');
-        if (closeBtn) closeBtn.click();
-        return {ok: false, why: '选项里没有「' + targetText + '」，可选：' + options.join('、')};
-    }
-    await sleep(250);
-
-    // 点「确定」
-    let confirmed = false;
-    for (const b of dlg.querySelectorAll('button')) {
-        const t = (b.textContent || '').trim();
-        if (t === '确定' || t === '确认') { b.click(); confirmed = true; break; }
-    }
-    if (!confirmed) return {ok: false, why: '分卷弹窗里找不到「确定」'};
-    await sleep(700);
-    return {ok: true, switched: true, options: options};
+    return {open: true, rows: rows, okBtn: okBtn, closeBtn: closeBtn};
 }"""
 
 _EDITOR_VOLUME_READ_JS = r"""() => {
-    // 读当前选中的卷名：左上角那颗按钮的文案里就有（形如「书名 第一卷：xxx」）
-    const cands = [...document.querySelectorAll('button, [role="button"], span, div')];
-    for (const el of cands) {
+    // 读左上角「当前卷」的文字。
+    //
+    // 2026-12 用户实测：按「含第N卷 + 子元素少」去找，抓回来的是**整页文本**
+    // （「…第一卷：青萍起微末 上次提交：第一卷快第60章 清算暗网…存草稿 下一步」），
+    // 于是永远判成「不是目标卷」。必须限定在左上角那个分卷容器内部，且取
+    // **文本最短**的那一层——那才是卷名本身，而不是包住整片区域的父容器。
+    const scope = document.querySelector('.publish-maintain-volume')
+               || document.querySelector('.publish-header-left')
+               || document;
+    let best = '';
+    for (const el of scope.querySelectorAll('*')) {
         const t = (el.textContent || '').trim();
-        if (!t || t.length > 120) continue;
-        const m = t.match(/第\s*[0-9一二三四五六七八九十百]+\s*卷[：:\s]*[^\s▾]*/);
-        if (m && el.children.length <= 2) return t;
+        if (!t || t.length > 80) continue;
+        if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
+        // 取最短的：最内层、最贴近卷名本身
+        if (!best || t.length < best.length) best = t;
     }
-    return '';
+    if (best) return best;
+    // 兜底：整个左上角区域（不再退到 document，避免又抓到整页）
+    const left = document.querySelector('.publish-header-left');
+    return left ? (left.textContent || '').trim().slice(0, 80) : '';
 }"""
 
 
@@ -5667,18 +5687,47 @@ async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
     if not ok:
         return False, why
 
+    # 弹窗里的一切点击都走 page.mouse.click（真实鼠标事件）。
+    # 2026-12 用户实测：弹窗能打开，但 JS 里 el.click() 选卷后点确定**不生效**——
+    # 又是合成事件不受信任。用户还确认了正确交互顺序：
+    #   点第二卷那一行 → 该行变灰底、文字变橙（选中反馈）→ 点「确定」才切换。
     try:
-        res = await page.evaluate(_EDITOR_VOLUME_DIALOG_JS, display_name)
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
     except Exception as e:
-        return False, f"操作分卷弹窗失败：{e}"
-    if not res.get("ok"):
-        return False, str(res.get("why") or "切换分卷失败")
+        return False, f"读取分卷弹窗结构失败：{e}"
+    if not q.get("open"):
+        return False, "分卷弹窗没有保持打开状态。"
 
-    await page.wait_for_timeout(500)
+    rows = q.get("rows") or []
+    target = next((r for r in rows if r["text"] == display_name), None)
+    if target is None:
+        names = [r["text"] for r in rows]
+        return False, (f"弹窗里没有「{display_name}」。"
+                       f"现有：{'、'.join(names) if names else '（读不到）'}")
+
+    # 1) 点目标卷那一行
+    await page.mouse.click(target["x"], target["y"])
+    await page.wait_for_timeout(450)
+
+    # 2) 确认真的选中了（截图里的反馈：整行出现操作图标 + 文字变橙）
+    q2 = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+    row2 = next((r for r in (q2.get("rows") or [])
+                 if r["text"] == display_name), None)
+    if row2 is not None:
+        picked = row2.get("hasActions") or (row2.get("color") != target.get("color"))
+        logger.info(f"  选中「{display_name}」"
+                    + ("（已高亮）" if picked else "（未观察到高亮，仍继续）"))
+
+    # 3) 点「确定」
+    okBtn = (q2 or q).get("okBtn")
+    if not okBtn:
+        return False, "分卷弹窗里找不到「确定」按钮。"
+    await page.mouse.click(okBtn["x"], okBtn["y"])
+    await page.wait_for_timeout(900)
+
+    # 4) 回读页面上的当前卷
     now = await editor_current_volume(page)
     if not now:
-        # 读不到当前卷：不能说「切好了」。宁可报错让用户看一眼，
-        # 也不能让整卷静默落进默认卷。
         return False, ("切换后读不到当前卷名，无法确认已切到"
                        f"「{display_name}」。请检查页面是否正常加载。")
     if display_name not in now:
@@ -5693,10 +5742,19 @@ async def volume_options_on_editor(page) -> list[str]:
     if not ok:
         return []
     try:
-        res = await page.evaluate(_EDITOR_VOLUME_DIALOG_JS, "")
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
     except Exception:
-        return []
-    return [str(x) for x in (res.get("options") or []) if str(x).strip()]
+        q = {}
+    names = [str(r["text"]) for r in (q.get("rows") or [])]
+    # 关掉弹窗，别把页面留在打开状态（后面的步骤还要用同一页）
+    close = q.get("closeBtn")
+    if close:
+        try:
+            await page.mouse.click(close["x"], close["y"])
+            await page.wait_for_timeout(300)
+        except Exception:
+            pass
+    return names
 
 
 async def resolve_platform_volume_name(page, book_id: str,
