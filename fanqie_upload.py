@@ -5389,22 +5389,67 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
 # 早先按 `.byte-select` 下拉去写，是错的（那是章节管理页的结构），
 # 在新建页一个都命中不了，于是报「找不到分卷下拉」。
 _EDITOR_VOLUME_TRIGGER_JS = r"""() => {
-    // 定位左上角那颗显示「书名 · 卷名 ▾」的按钮。
-    // 按文案特征找，而不是靠 class：class 会随平台改版变，
-    // 而「书名 + 第N卷」这种文案结构相对稳定。
-    const cands = [...document.querySelectorAll(
-        'button, [role="button"], .arco-trigger, [class*="select"], [class*="chapter"]')];
-    for (const el of cands) {
-        const t = (el.textContent || '').trim();
-        if (!t || t.length > 120) continue;
-        // 形如「xxx 第一卷：yyy」/「xxx 第2卷 yyy」
-        if (/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) {
-            // 取最内层可点元素，避免点到包住整页的容器
-            if (el.querySelector('button, [role="button"]')) continue;
-            return {found: true, text: t};
+    // 定位左上角那颗「《书名》 第N卷：xxx ▾」的触发元素。
+    //
+    // 2026-12 用户实测给出的关键线索：真正能点的是 **class="muye-link-text"**
+    // 的元素，但不确定是它的哪一层父节点在响应点击。所以策略是：
+    //   1. 找文本含「第N卷」且带 muye-link-text 类的最内层元素；
+    //   2. 从它开始**逐层向上**尝试点击（最多 5 层），每点一次就检查
+    //      分卷弹窗有没有出现；出现了就停。
+    //
+    // 为什么要逐层试：这类平台的「可点区域」常常是包着文字的容器，
+    // 而不是文字本身。猜某一层必然要来回试错，不如让浏览器当场试。
+    const isOpen = () => [...document.querySelectorAll(
+            '.arco-modal, .byte-modal, [role="dialog"]')]
+        .some(m => {
+            const t = (m.textContent || '').trim();
+            return t.includes('新建分卷') || t.startsWith('分卷');
+        });
+
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // 候选：优先 muye-link-text，其次任何含「第N卷」的最内层元素
+    const pick = () => {
+        const linkTexts = [...document.querySelectorAll('.muye-link-text')]
+            .filter(el => /第\s*[0-9一二三四五六七八九十百]+\s*卷/
+                .test((el.textContent || '').trim()));
+        if (linkTexts.length) {
+            linkTexts.sort((a, b) =>
+                (a.textContent || '').trim().length
+                - (b.textContent || '').trim().length);
+            return linkTexts[0];
         }
-    }
-    return {found: false};
+        const all = [...document.querySelectorAll('span, div, a, button')];
+        let best = null;
+        for (const el of all) {
+            const t = (el.textContent || '').trim();
+            if (!t || t.length > 120) continue;
+            if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
+            if (!best || t.length < best.t.length) best = {el: el, t: t};
+        }
+        return best ? best.el : null;
+    };
+
+    return (async () => {
+        const start = pick();
+        if (!start) return {found: false, tried: []};
+        const text = (start.textContent || '').trim();
+        const tried = [];
+        let el = start;
+        for (let depth = 0; depth < 5 && el; depth++) {
+            const tag = el.tagName.toLowerCase();
+            const cls = (el.className || '').toString().slice(0, 80);
+            tried.push('<'.concat(tag, '> .').concat(cls));
+            el.click();
+            await sleep(500);
+            if (isOpen()) {
+                return {found: true, text: text, clickedDepth: depth,
+                        clickedTag: tag, clickedCls: cls, tried: tried};
+            }
+            el = el.parentElement;
+        }
+        return {found: true, text: text, opened: false, tried: tried};
+    })();
 }"""
 
 _EDITOR_VOLUME_DIALOG_JS = r"""async (targetText) => {
@@ -5506,25 +5551,33 @@ async def editor_current_volume(page) -> str:
 
 
 async def open_volume_dialog(page) -> tuple[bool, str]:
-    """点左上角那颗分卷按钮，打开「分卷」弹窗。返回 (ok, 说明)。"""
+    """点左上角那颗分卷按钮，打开「分卷」弹窗。返回 (ok, 说明)。
+
+    _EDITOR_VOLUME_TRIGGER_JS 会**自己从文字层往上试点击**直到弹窗出现，
+    所以这里不需要再点一次——只要看它成没成功。
+
+    为什么不在 Python 侧用 locator 点：`text=` 是模糊匹配，页面上「第N卷」
+    可能出现多次（侧栏、提示文案里都有），locator.first 很容易点错元素。
+    在 evaluate 里拿着具体 DOM 节点逐层试，最贴近用户手动操作的过程。
+    """
     try:
         trig = await page.evaluate(_EDITOR_VOLUME_TRIGGER_JS)
     except Exception as e:
-        return False, f"查找分卷按钮失败：{e}"
+        return False, f"查找并点击分卷按钮失败：{e}"
+
     if not trig.get("found"):
-        return False, "新建章节页左上角没找到分卷按钮（页面上没有「第N卷」字样的可点元素）"
-    # 用文案精确点击那颗按钮：evaluate 里返回的元素没法直接 click，
-    # 交给 Playwright 按可见文本点。
-    txt = trig.get("text") or ""
-    try:
-        loc = page.locator(f"text={txt}").first
-        if await loc.count() > 0:
-            await loc.click(timeout=5000)
-        else:
-            return False, f"分卷按钮「{txt[:30]}」不可点击"
-    except Exception as e:
-        return False, f"点击分卷按钮失败：{e}"
-    await page.wait_for_timeout(600)
+        return False, ("新建章节页上找不到带「第N卷」字样的元素。"
+                       "请确认页面已完全加载（可以先手动打开该页看一眼）。")
+
+    tried = trig.get("tried") or []
+    if trig.get("opened") is False or not trig.get("clickedDepth", -1) >= 0:
+        return False, (f"找到了卷名文字「{(trig.get('text') or '')[:40]}」，"
+                       f"但从它开始向上试了 {len(tried)} 层都没弹出分卷对话框。"
+                       f"\n尝试过的层级：{' → '.join(tried[:6])}")
+
+    logger.info(f"  点开分卷弹窗（点的是第 {trig.get('clickedDepth', 0)} 层，"
+                f"<{trig.get('clickedTag')}> .{trig.get('clickedCls')}）")
+    await page.wait_for_timeout(400)
     return True, ""
 
 
@@ -7404,6 +7457,97 @@ def _run_tool_cmd(name, args, *, force_readonly=False):
                    readonly=force_readonly)
 
 
+async def cmd_probe_editor(book_id: str) -> int:
+    """诊断：把新建章节页的分卷相关 DOM 结构导出来。
+
+    为什么要这个命令（2026-12）：切卷靠的是页面上的 DOM 交互，而平台的
+    实际结构与文档/旧代码里的假设经常对不上。用户报「没找到按钮」时，
+    靠猜选择器要来回好几轮；直接导出真实结构，一轮就能改准。
+
+    **只读**：打开新建章节页、导出元素信息，点开分卷弹窗读一次选项再关掉，
+    不填任何内容、不提交、不创建章节。
+    """
+    if not AUTH_FILE.exists():
+        logger.error("尚未登录，请先运行 login")
+        return 2
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=False)
+        page = await context.new_page()
+        try:
+            url = NEW_CHAPTER_URL_TPL.format(book_id=book_id)
+            if not await goto_with_login_retry(page, url):
+                logger.error("打不开新建章节页（登录可能已失效）")
+                return 2
+            try:
+                await wait_for_editor_ready(page)
+            except Exception as e:
+                logger.error(f"编辑器没就绪：{e}")
+                return 2
+
+            logger.info("=" * 60)
+            logger.info("  新建章节页 DOM 诊断（只读）")
+            logger.info("=" * 60)
+
+            info = await page.evaluate(r"""() => {
+                const out = {url: location.href, candidates: [], dialogs: []};
+                const seen = new Set();
+                for (const el of document.querySelectorAll(
+                        'button, [role="button"], a, span, div')) {
+                    const t = (el.textContent || '').trim();
+                    if (!t || t.length > 80 || seen.has(t)) continue;
+                    if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
+                    seen.add(t);
+                    const r = el.getBoundingClientRect();
+                    out.candidates.push({
+                        text: t.slice(0, 60),
+                        tag: el.tagName.toLowerCase(),
+                        cls: (el.className || '').toString().slice(0, 100),
+                        childCount: el.children.length,
+                        rect: [Math.round(r.x), Math.round(r.y),
+                               Math.round(r.width), Math.round(r.height)],
+                    });
+                }
+                for (const m of document.querySelectorAll(
+                        '.arco-modal, .byte-modal, [role="dialog"]')) {
+                    out.dialogs.push((m.textContent || '').trim().slice(0, 120));
+                }
+                return out;
+            }""")
+
+            logger.info(f"页面：{info.get('url')}")
+            cands = info.get("candidates") or []
+            if not cands:
+                logger.error("页面上**没有**任何带「第N卷」字样的元素。")
+                logger.error("这说明新建章节页此时还没显示卷信息，或文案不同。")
+            else:
+                logger.info(f"找到 {len(cands)} 个含「第N卷」的元素：")
+                for c in cands:
+                    logger.info(
+                        f"  文本「{c['text']}」")
+                    logger.info(
+                        f"    标签 <{c['tag']}> 子元素 {c['childCount']} 个 "
+                        f"位置 {c['rect']}")
+                    logger.info(f"    class: {c['cls']}")
+
+            if info.get("dialogs"):
+                logger.info("当前已存在的对话框：")
+                for d in info["dialogs"]:
+                    logger.info(f"  {d}")
+
+            # 试着点开分卷弹窗读选项
+            ok, why = await open_volume_dialog(page)
+            if ok:
+                opts = await volume_options_on_editor(page)
+                logger.info(f"分卷弹窗可以打开，选项：{opts or '（读不到）'}")
+            else:
+                logger.warning(f"点开分卷弹窗失败：{why}")
+            logger.info("")
+            logger.info("请把上面这段完整输出发回，用来修正选择器。")
+            return 0
+        finally:
+            await close_browser_safely(browser)
+
+
 async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
     """卷文件 ↔ 平台章节的差异预览。**只读**：不改平台、不改台账。
 
@@ -7800,6 +7944,12 @@ def main():
     rm.add_argument("--use-ai", action="store_true", help=_H_USE_AI)
 
     # volume-sync: 卷文件 ↔ 平台章节的差异预览（只读）
+    # probe-editor：把新建章节页的分卷相关 DOM 结构导出来（只读）
+    pe = sub.add_parser(
+        "probe-editor",
+        help="诊断用：导出新建章节页的分卷 DOM 结构（只读，不建章）")
+    pe.add_argument("--book-id", required=True, help=_H_BOOK_ID)
+
     vs = sub.add_parser(
         "volume-sync",
         help="核对卷文件与平台上的差异（只读）：新增 / 待改写 / 未变 / 线上多余")
@@ -7874,6 +8024,8 @@ def main():
         _run_tool_cmd("remap", args, force_readonly=True)
     elif args.command == "clean-drafts":
         _run_tool_cmd("clean_drafts", args)
+    elif args.command == "probe-editor":
+        sys.exit(asyncio.run(cmd_probe_editor(args.book_id)))
     elif args.command == "volume-sync":
         sys.exit(asyncio.run(
             cmd_volume_sync(args.directory, args.book_id, args)))
