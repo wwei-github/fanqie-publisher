@@ -82,10 +82,29 @@ if r:
     check("说明会落进别的卷", "落进" in r["error"] or "末尾" in r["error"],
           r["error"][:60])
 
-print("== 卷名差一个字也算缺卷（不做模糊匹配） ==")
+print("== 平台卷名带「第N卷：」前缀也要认得出来（2026-12 真实截图） ==")
+# 平台上的卷名是「第二卷：百道炼长生」，本地解析出来的是「百道炼长生」。
+# 只规范化本地一边等于永远对不上——用户会看到「平台明明有这个卷却报缺」。
+r = run_with([{"volume_name": "第一卷：青萍起微末"},
+              {"volume_name": "第二卷：百道炼长生"}])
+check("只报真正缺的那一卷", r is not None
+      and r.get("missingVolumes") == ["孤城祭山河"],
+      str(r.get("missingVolumes") if r else None))
+r = run_with([{"volume_name": "第一卷：青萍起微末"},
+              {"volume_name": "第二卷：百道炼长生"},
+              {"volume_name": "第三卷：孤城祭山河"}])
+check("三卷带前缀也齐全 → 放行", r is None, str(r)[:80])
+
+print("== 语义要点：规范化只去前缀与空白，不做模糊匹配 ==")
+# 尾随空格会被 strip 掉（合理——那多半是手滑），但**名字不同必须报缺**。
 r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生"},
               {"volume_name": "孤城祭山河 "}])
-check("尾随空格导致不匹配 → 拦下", r is not None, "不该放行")
+check("尾随空格视为同一个卷（strip 后相等）", r is None, str(r)[:60])
+r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生"},
+              {"volume_name": "孤城祭山"}])
+check("名字真的不同 → 报缺", r is not None
+      and "孤城祭山河" in (r.get("missingVolumes") or []),
+      str(r.get("missingVolumes") if r else None))
 
 print("== 单卷书（平台没有卷列表）→ 放行 ==")
 r = run_with([])

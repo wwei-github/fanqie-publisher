@@ -1239,25 +1239,42 @@ class Api:
                     "error": "无法读取平台卷列表，为避免章节落到错误的卷，已中止。"
                              "请检查登录状态后重试。"}
 
-        plat_names = []
+        # 平台卷名通常带「第N卷：」前缀（如「第二卷：百道炼长生」），而本地
+        # 卷名在解析时已经把这个前缀去掉了（「百道炼长生」）。**两边都要
+        # 规范化后再比**——2026-12 用户实测：平台明明有「第二卷：百道炼长生」，
+        # 却被报成「缺少此卷」。只规范化本地一边等于永远对不上。
+        plat_raw = []
         for v in (vols or []):
             n = v.get("volume_name") or v.get("text") if isinstance(v, dict) else str(v)
             if n:
-                plat_names.append(str(n))
+                plat_raw.append(str(n))
+
+        # 显示用原名，比较用规范化名
+        plat_norm = {}
+        for raw in plat_raw:
+            plat_norm.setdefault(fu.volume_name_from_path(Path(raw)), raw)
+        plat_names = plat_raw
 
         local_names = [v["name"] for v in volumes]
-        missing = [n for n in local_names if n not in plat_names]
+        missing = [n for n in local_names if n not in plat_norm]
 
         # 平台是单卷书（拿不到卷列表）时不拦：没有「卷」这个概念可对。
         if not plat_names:
             return None
 
         if missing:
+            # 把两边名字都列出来（含规范化后的样子），否则用户看到两个
+            # 长得一样的名字被报成不一致，只会以为工具坏了。
+            plat_detail = "\n".join(
+                f"    · {raw}" + ("" if norm == raw else f"  → 按「{norm}」比对")
+                for norm, raw in plat_norm.items())
             return {
                 "ok": False,
                 "error": (
-                    f"平台上缺少这些卷：{'、'.join(missing)}。\n"
-                    f"平台现有卷：{'、'.join(plat_names)}\n\n"
+                    f"平台上缺少这些卷：{'、'.join(missing)}。\n\n"
+                    f"平台现有卷（{len(plat_detail.splitlines())} 个）：\n"
+                    f"{plat_detail}\n\n"
+                    f"本地卷名（已去掉「第N卷」前缀）：{'、'.join(local_names)}\n\n"
                     f"新建章节只能追加到全书末尾，不能指定卷。"
                     f"若就这样发，这些卷的章会全部落进别的卷"
                     f"（用户实测过三卷全进第一卷）。\n"
