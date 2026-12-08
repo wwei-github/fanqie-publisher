@@ -42,3 +42,10 @@ Thumbs.db
 .qoder*
 .probe/
 .gstack/
+
+node_modules/
+# Web 前端
+web/node_modules/
+# web/dist 必须入库：终端用户只需要 Python，不该要求装 Node 再构建。
+# 上面通用的 dist/ 规则会把 Python 的构建目录和前端产物一起忽略，这里开例外。
+!web/dist/

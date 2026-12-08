@@ -1,0 +1,167 @@
+/* 全局样式：暖白稿纸底 + 发丝描边，对齐 Tk 版视觉规范。 */
+
+:root {
+  --c-base: #fcfbf9;
+  --c-field: #ffffff;
+  --c-ink: #241f1a;
+  --c-ink-soft: #6e675d;
+  --c-hairline: #e2dbcf;
+  --c-tomato: #d8402b;
+  --c-tomato-dark: #b02e1d;
+  --c-sched: #e5822a;
+  --c-sched-text: #c44e00;
+  --c-btn-bg: #f0ece4;
+  --c-ok: #2e7d46;
+  --c-warn: #c0392b;
+
+  --font-ui: 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB',
+    'Source Han Sans SC', system-ui, -apple-system, sans-serif;
+  --font-mono: 'SF Mono', 'Cascadia Mono', Consolas, 'Liberation Mono', monospace;
+
+  /* 覆盖 Arco 的主色，让所有 Arco 组件与这套工具的品牌红一致。
+     比逐个组件配 style 可靠：漏配一个就会在界面里冒出一块平台蓝。 */
+  --primary-6: 216, 64, 43;
+  --primary-5: 226, 98, 78;
+  --primary-7: 176, 46, 29;
+  --link-6: 216, 64, 43;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--c-base);
+  color: var(--c-ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  /* WebView 里禁用横向滚动条：窄窗口下靠布局换行，而不是把操作条挤出屏幕。 */
+  overflow-x: hidden;
+}
+
+/* ---- 卡片 ---- */
+.card {
+  background: var(--c-base);
+  border: 1px solid var(--c-hairline);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+.card + .card { margin-top: 12px; }
+
+.card-title {
+  font-weight: 600;
+  font-size: 14px;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.card-title::before {
+  content: '';
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--c-tomato);
+}
+
+/* ---- 品牌条 ---- */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--c-hairline);
+  margin-bottom: 12px;
+}
+.brand-name {
+  font-weight: 600;
+  font-size: 16px;
+  letter-spacing: 0.2px;
+}
+.brand-name .dot { color: var(--c-tomato); }
+.brand-links {
+  margin-left: auto;
+  display: flex;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--c-ink-soft);
+}
+.brand-links a { color: var(--c-tomato-dark); cursor: pointer; text-decoration: none; }
+.brand-links a:hover { text-decoration: underline; }
+
+/* ---- 新手引导 ---- */
+.guide-bar {
+  border: 1px solid var(--c-hairline);
+  border-radius: 8px;
+  background: #fffdf9;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+}
+.guide-steps { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.guide-step { color: var(--c-ink-soft); }
+.guide-step.active { color: var(--c-tomato); font-weight: 600; }
+.guide-arrow { color: var(--c-hairline); }
+
+/* 窄窗口下把引导栏收成一条：内容区（章节预览）才是上传前唯一的复核环节，
+   不能让它被引导栏挤没。Tk 版是按像素阈值手动收起，Web 版交给 CSS。 */
+@media (max-width: 900px) {
+  .guide-hint { display: none; }
+}
+
+/* ---- 运行日志 ---- */
+.log-panel {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  height: 240px;
+  overflow-y: auto;
+  background: var(--c-field);
+  border: 1px solid var(--c-hairline);
+  border-radius: 6px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.log-line.warning { color: var(--c-sched-text); }
+.log-line.error { color: var(--c-warn); }
+.log-line.debug { color: var(--c-ink-soft); }
+.log-time { color: var(--c-ink-soft); margin-right: 6px; }
+
+/* ---- 底栏 ---- */
+.action-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--c-hairline);
+  padding-top: 10px;
+  margin-top: 12px;
+}
+.action-bar .progress-wrap { flex: 1; min-width: 120px; }
+
+/* ---- 布局 ---- */
+.main-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 16px;
+}
+@media (max-width: 960px) {
+  .main-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.app-shell {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 16px 18px 8px;
+}
+
+.section-help { color: var(--c-ink-soft); cursor: help; margin-left: auto; }
+
+.empty-hint {
+  color: var(--c-ink-soft);
+  font-size: 13px;
+  padding: 6px 0;
+}

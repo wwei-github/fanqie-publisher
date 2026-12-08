@@ -9,6 +9,13 @@ REM    __hidden__  the relaunched hidden instance (normal path, no window)
 REM    debug       run visibly in the current console (troubleshooting)
 REM ==========================================================================
 set "MODE="
+REM run.bat web  → 新的 React/WebView 界面（run_web.bat）。
+REM 默认仍是 Tk 版；两个界面并存，随时可以退回。
+if /i "%~1"=="web" (
+    shift
+    call "%~dp0run_web.bat" %*
+    exit /b %errorlevel%
+)
 if /i "%~1"=="debug"      set "MODE=debug"
 if /i "%~1"=="__hidden__" set "MODE=hidden"
 if defined MODE goto :main

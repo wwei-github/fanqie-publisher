@@ -43,6 +43,19 @@
 
 Windows 下环境就绪时**不弹命令行窗口**，只出 GUI；需要装东西时才弹安装进度窗口。排查问题用 `run.bat debug` 保留控制台输出，程序异常退出会自动用记事本打开启动日志。
 
+### 两套界面：Tk 版与 WebView 版
+
+仓库里有两套界面，功能相同、共用同一个引擎，可以随时切换：
+
+| 入口 | 界面 | 启动 |
+| ---- | ---- | ---- |
+| `run.bat` / `run.sh` | Tkinter（原有） | 双击 / `bash run.sh` |
+| `run.bat web` / `bash run_web.sh` | React + Arco Design（WebView） | 同上，加一个 `web` |
+
+WebView 版用 pywebview 嵌入系统自带的浏览器内核（macOS 用 WKWebView、Windows 用 WebView2、Linux 用 WebKitGTK），不额外打包 Chromium。**两者读写同一份 `.gui_state.json` / `config.json`**，所以不要同时打开两套界面。
+
+Windows 上如果 WebView 版启动后白屏，通常是缺少 Microsoft Edge WebView2 Runtime（Windows 10/11 一般已预装）。安装地址：<https://developer.microsoft.com/microsoft-edge/webview2/>。
+
 ## 使用指南
 
 首次打开会弹**新手引导**；主界面顶部还有一条引导栏，按「登录 → 选作品 → 选章节文件夹 → 上传/修改」实时高亮当前步骤。引导栏那一行**右边有一颗能点的「下一步」按钮**，会跟着进度变成当前该做的那一步（登录 / 新建 → 刷新作品列表 → 选择文件夹 → 开始上传），点它就是做这一步，不必自己在界面里找是哪颗按钮。引导栏可收起（矮屏会自动收起），收起后那颗按钮仍在细条右端。各区块旁的 `(?)` 有单独说明，随时点「❓帮助」重看新手引导。

@@ -46,6 +46,17 @@
 前者查重复实现，后者查「GUI 有的能力命令行也得有」。写新功能时两个入口都要接上，
 共用同一个解析器（README 里说的「失败汇总给的章节号在两个入口粘贴效果完全一样」就是这个意思）。
 
+**第三个入口：WebView 界面（`web/`）。** 界面用 React + Arco，由 pywebview 嵌进
+系统浏览器内核，引擎仍是 `fanqie_upload`，一行不改。`web/bridge/api.py` 是**薄适配层**，
+只允许做三件事：跑 asyncio 的后台线程、线程安全的事件队列、调用核心已有函数并整形返回值。
+**禁止**在这里出现平台 selector、URL 字面量、重试退避、排期/审计/重排算法、批处理中止判断
+——`tests/test_web_bridge_thin.py` 会扫源码守这条。界面上的每一句中文都来自
+`get_state()` 返回的 `vocab`（源头是 `fanqie_upload` 里的 `BTN_*` / `TIP_*` / `MODE_*` /
+`STEP_HINTS` / `SECTION_HELP`），**TS 里不硬编码第二份**。
+`tests/test_web_bridge_parity.py` 守「Tk 有的能力 Web 也得有，且界面真接上了」。
+界面改动后要重建 `web/dist`（`cd web && npm run build`），产物提交进仓库，
+终端用户因此只需要 Python、不用装 Node。
+
 **注释解释「为什么」，不是「是什么」。**
 这个仓库的注释密度高是有意的：它们记录平台怪癖、实测证据、历史 bug 的来龙去脉。
 写注释时带上具体的日期和观测到的平台原文（`2026-08-20 实测确认`、`平台原话是「审核中暂不支持修改」`），
@@ -104,7 +115,13 @@ for s in login books upload remap audit clean-drafts reschedule; do
 done
 
 # 4. pyflakes：不要真错误（未用导入、未定义名字、拼错的变量）
-python -m pyflakes fanqie_gui.py fanqie_upload.py tools/*/*.py tests/*.py
+python -m pyflakes fanqie_gui.py fanqie_upload.py fanqie_web.py \
+  web/bridge/api.py tools/*/*.py tests/*.py
+
+# 5. WebView 界面（改了 web/ 才需要）：类型检查 + 构建，产物必须跟着更新
+cd web && npm install && npm run build && cd ..
+#    CI 会检查 web/dist 与源码是否同步：
+#    git status --porcelain web/dist 有输出 = 改了界面忘了重建
 ```
 
 **改动核心逻辑后整目录跑一遍确认全绿。** 尤其是发布路径——上面第 2 条防线全靠测试守着。
