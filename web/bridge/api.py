@@ -615,7 +615,7 @@ class Api:
     async def _volume_update_impl(self, directory, book_id, volume,
                                   run, verify_content, use_ai):
         res = await fu.run_volume_update(
-            Path(directory), book_id, volume,
+            Path(str(directory or '')).expanduser(), book_id, volume,
             run=bool(run), verify_content=bool(verify_content),
             use_ai=bool(use_ai),
             progress_cb=lambda done, tot: self.bus.push(
@@ -1216,7 +1216,7 @@ class Api:
         发出去的就会是旧正文。**执行时重新读盘**才是唯一正确的来源。
         """
         directory = opts.get("directory") or ""
-        d = Path(directory)
+        d = Path(str(directory or '')).expanduser()
         if not directory or not d.is_dir():
             return None, "目录不存在或不可读"
         files = fu.get_md_files(d)

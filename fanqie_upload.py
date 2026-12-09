@@ -1643,7 +1643,8 @@ def _platform_title_matches(platform_title, local_title: str) -> bool:
 
 def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
                      book_id: str, *, verify_content: bool = False,
-                     platform_volumes: list | None = None) -> dict:
+                     platform_volumes: list | None = None,
+                     force_all: bool = False) -> dict:
     """算出一份「本地卷文件 ↔ 平台章节」的同步计划。**纯函数，不碰网络。**
 
     volumes: parse_volume_files 的输出 [{path, name, items}]
@@ -1652,6 +1653,15 @@ def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
     ledger: load_sync_ledger 的输出
     verify_content: True 时把「标题相同」的章也标成待确认（提示需要逐字比对）；
                     False（默认）就停在标题这一层
+    force_all: **按卷更新用的口径**——平台上存在的章一律算「待改写」，
+               不管标题一不一样。
+
+               为什么需要它（2026-12 用户反馈「一直提示没有内容需要更新」）：
+               章节列表接口**没有正文字段**，所以「正文改没改」无从得知。
+               默认口径只能靠标题判断，于是「只改正文、没改标题」的修改
+               永远被归到 same，用户改了半天的内容，预览却说没东西可更新。
+               用户的原话是要「对章节名称和内容强制全部更新」——那就照做：
+               不猜哪里变了，整卷重写一遍。代价是这些章都要重新过审。
 
     返回结构:
       {
@@ -1728,7 +1738,12 @@ def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
             plat = pool.get(n)
             entry = {"num": n, "title": title, "hash": fp_hash,
                      "platform": plat}
-            if prev is not None and prev.get("hash") == fp_hash:
+            if force_all:
+                # 强制全量改写：平台上有的章一律要改，不等任何判据。
+                # 这是「按卷更新」的默认口径（见函数 docstring）。
+                # 台账在这里**不能**用来跳过——它挡的正是用户要的效果。
+                (new if plat is None else changed).append(entry)
+            elif prev is not None and prev.get("hash") == fp_hash:
                 # 第 0 层：指纹与上次同步时相同 —— **这一章一定是好的**，
                 # 不管平台现在长什么样都不用再看。这才是「文件没变就不核对」
                 # 的落点：它不依赖文件 mtime（touch 一下也会命中），比整卷
@@ -7875,6 +7890,7 @@ async def run_volume_update(directory: Path, book_id: str,
                             volume_name: str, *, run: bool = False,
                             verify_content: bool = False,
                             use_ai: bool = False,
+                            only_changed: bool = False,
                             target_volume: str = "",
                             progress_cb=None,
                             cancel_check=None) -> dict:
@@ -7897,9 +7913,11 @@ async def run_volume_update(directory: Path, book_id: str,
 
     返回 dict：{ok, plan, summary, success, failed, fail_list, ...}
     """
-    d = Path(directory or "")
+    # expanduser：从命令行/界面粘贴进来的路径常带 `~`（macOS 用户习惯），
+    # Path("~/x") 不会展开它，is_dir() 永远 False，于是报「目录不存在」。
+    d = Path(directory or "").expanduser()
     if not directory or not d.is_dir():
-        return {"ok": False, "error": "目录不存在或不可读"}
+        return {"ok": False, "error": f"目录不存在或不可读：{d}"}
     files = get_md_files(d)
     if not files:
         return {"ok": False, "error": "目录中没有 .md/.txt 文件"}
@@ -7927,8 +7945,12 @@ async def run_volume_update(directory: Path, book_id: str,
 
     # volume_sync_plan 接受「平台章节列表」；这里给它本卷的 rows 即可。
     # 单卷视角下不需要 platform_volumes：rows 全部属于这一卷。
+    # **默认 force_all**：平台上有的章一律改写，不靠标题猜哪里变了
+    #（接口没有正文字段，「只改正文」的修改永远猜不出来）。
+    # only_changed=True 时退回「只改标题有变的」，省去重新过审的代价。
     plan = volume_sync_plan(vols, rows, load_sync_ledger(), book_id,
-                            verify_content=verify_content)
+                            verify_content=verify_content,
+                            force_all=not only_changed)
     target = plan["volumes"][0] if plan.get("volumes") else {}
     changed = target.get("changed") or []
 
@@ -7944,8 +7966,10 @@ async def run_volume_update(directory: Path, book_id: str,
     }
     if not run:
         base["dryRun"] = True
-        base["summary"] = (f"预览：卷「{volume_name}」待改写 {len(changed)} 章，"
-                           f"新增 {base['newCount']} 章，未变 {base['sameCount']} 章")
+        scope = "仅标题有变化的" if only_changed else "全部"
+        base["summary"] = (f"预览（{scope}）：卷「{volume_name}」待改写 "
+                           f"{len(changed)} 章，新增 {base['newCount']} 章"
+                           + (f"，未变 {base['sameCount']} 章" if only_changed else ""))
         return base
     if not changed:
         base["summary"] = f"卷「{volume_name}」没有需要改写的章。"
@@ -8026,8 +8050,8 @@ async def cmd_volume_update(args) -> int:
     res = await run_volume_update(
         args.directory, args.book_id, args.volume,
         run=bool(getattr(args, "run", False)),
-        verify_content=bool(getattr(args, "verify_content", False)),
-        use_ai=bool(getattr(args, "use_ai", False)))
+        use_ai=bool(getattr(args, "use_ai", False)),
+        only_changed=bool(getattr(args, "only_changed", False)))
 
     if not res.get("ok"):
         logger.error(res.get("error") or "按卷更新失败")
@@ -8082,10 +8106,11 @@ async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
 
     返回退出码：0 正常，3 需要人工关注（有新增或待改写）。
     """
-    if not directory or not Path(directory).is_dir():
+    _cdir = Path(str(directory or "")).expanduser()
+    if not directory or not _cdir.is_dir():
         logger.error(f"目录不存在: {directory}")
         return 2
-    files = get_md_files(Path(directory))
+    files = get_md_files(_cdir)
     if not files:
         logger.error(f"在 {directory} 及其子文件夹中没有找到 .md/.txt 文件")
         return 2
@@ -8489,8 +8514,10 @@ def main():
     vu.add_argument("--run", action="store_true",
                     help="真的改写到平台。不加只预览——改写已发布章要重新过审、"
                          "读者可能收到更新")
-    vu.add_argument("--verify-content", action="store_true",
-                    help="标题相同也逐章比正文（慢，但能发现「只改正文没改标题」）")
+    vu.add_argument("--only-changed", action="store_true",
+                    help="只改写标题有变化的章。默认是**整卷强制更新**——"
+                         "章节接口没有正文字段，只改正文的修改靠标题判断不出来，"
+                         "所以默认把这一卷的平台章全部重写一遍")
     vu.add_argument("--use-ai", action="store_true", help=_H_USE_AI)
     vu.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 

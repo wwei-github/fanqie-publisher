@@ -72,6 +72,37 @@ check("1 章新增", len(v["new"]) == 1, str(len(v["new"])))
 check("待改写是第 61 章", v["changed"][0]["num"] == 61,
       str([e["num"] for e in v["changed"]]))
 
+print("== 默认整卷强制更新（用户反馈「一直提示没有内容需要更新」） ==")
+# 章节接口没有正文字段，「只改正文没改标题」的修改靠标题永远判断不出来，
+# 于是全被判成「未变」。用户要的是「强制全部更新」，所以默认 force_all。
+plan_all = fu.volume_sync_plan(vols, platform, {}, BOOK,
+                               platform_volumes=[{"volume_name": "百道炼长生"}],
+                               force_all=True)
+va = plan_all["volumes"][0]
+check("force_all：平台上有的章全部进 changed",
+      len(va["changed"]) == 2, str(len(va["changed"])))
+check("force_all：标题相同也照改",
+      {e["num"] for e in va["changed"]} == {61, 62},
+      str([e["num"] for e in va["changed"]]))
+check("force_all：平台上没有的仍算新增",
+      len(va["new"]) == 1, str(len(va["new"])))
+matched_all = fu.volume_update_matched(plan_all, NAME, vols, BOOK)
+check("force_all 构造出 2 条改写", len(matched_all) == 2, str(len(matched_all)))
+
+print("== 台账不能挡住强制更新 ==")
+led_all = {}
+fu.update_sync_ledger(led_all, BOOK, vols)      # 先记账：所有章都「已同步」
+plan_again = fu.volume_sync_plan(vols, platform, led_all, BOOK,
+                                 platform_volumes=[{"volume_name": NAME}],
+                                 force_all=True)
+check("记过账也照样进 changed（force_all 不看台账）",
+      len(plan_again["volumes"][0]["changed"]) == 2,
+      str(len(plan_again["volumes"][0]["changed"])))
+plan_ledger = fu.volume_sync_plan(vols, platform, led_all, BOOK,
+                                  platform_volumes=[{"volume_name": NAME}])
+check("非 force_all 时台账才会跳过", len(plan_ledger["volumes"][0]["changed"]) == 0,
+      str(len(plan_ledger["volumes"][0]["changed"])))
+
 print("== 构造 matched：必须补上 editUrl ==")
 matched = fu.volume_update_matched(plan, NAME, vols, BOOK)
 check("只构造 1 条（只取 changed）", len(matched) == 1, str(len(matched)))
