@@ -27,6 +27,7 @@ MD 文件格式:
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -3960,19 +3961,26 @@ _SIGNED_CHAPTER_LIST_JS = r"""() => {
 }"""
 
 
-VOLUME_INDEX_STRIDE = 10000    # index = 卷序号(0起) * 10000 + 卷内位置
+VOLUME_INDEX_STRIDE = 10000    # 历史常量，仅保留给旧测试；生产路径不再依赖它
 
 
 def global_position(index, offsets):
     """把 chapter_list 的 index 换算成「全书第几个位置」。
 
-    2026-08-20 在真多卷作品（3 卷 100+150+115=365 章）上实测:
-      卷1 index 1~100、卷2 index 10001~10150、卷3 index 20001~20115
-    即 index = 卷序号(0 起) * 10000 + 卷内位置。全书位置 = 前面各卷章数之和
-    + 卷内位置，365 章逐条比对「全局位置 == 标题第N章」零偏差。
+    **生产路径已不再调用它**（2026-12）。保留函数与常量是为了兼容既有的
+    自检与测试，但它们编码的是一个**不成立的假设**：
 
-    offsets: {卷序号: 前面各卷 item_count 之和}。单卷书 offsets={0:0}，
-    此时返回值就等于 index，与单卷逻辑完全一致（所以调用方不必分叉）。
+    2026-08-20 在一本 3 卷作品（100+150+115 章）上实测到
+    index = 卷序号 × 10000 + 卷内位置，于是被写成通用规律。2026-12 用户
+    实测另一本书：卷 2 的 index 是 82/81/80——**只有卷内位置，没有卷前缀**。
+    同一个平台、不同书编码不一致，任何基于 index 进制的换算都会在某一类书上
+    算错或直接中止。
+
+    现在的口径（见 fetch_chapter_items）：卷归属由「请求的是哪个 volume_id」
+    决定；全书位置由「前面各卷的实际章数累加」决定。两者都与 index 进制无关。
+
+    offsets 的键**必须用卷自己的 index 字段**（volume_list 里那个），不是
+    enumerate 的下标——卷的全局序号可能不从 0 开始。
     """
     vol = index // VOLUME_INDEX_STRIDE
     return offsets.get(vol, 0) + index % VOLUME_INDEX_STRIDE
@@ -4042,63 +4050,73 @@ async def fetch_chapter_items(page, book_id):
             except Exception as e:
                 logger.debug(f"取分卷列表失败，按单卷处理: {e}")
 
-        # 逐卷抓；偏移量按卷序累加，得到跨卷连续的全书位置
+        # 逐卷抓，按卷序累加章数得到「全书位置」。
+        #
+        # ## 为什么不再用 index//10000 推断卷归属
+        #
+        # 早期实现假设 index = 卷全局序号 × 10000 + 卷内位置（2026-08-20 在
+        # 一本书上实测出的规律），并用它校验每卷抓回的数据对不对。2026-12
+        # 用户实测发现**同一个平台、不同书的编码并不一致**：
+        #   · 某书卷 2 的 index 是 50054、50053…（全局序号 5 × 10000 + 卷内位）；
+        #   · 另一书卷 2 的 index 却是 82、81、80（**只有卷内位置**，没有卷前缀）。
+        # 按 index 校验，两种书必有一种被误判成「volume_id 替换没生效」并中止，
+        # 整批取数直接挂掉——卷同步、按卷更新、对账全用不了。
+        #
+        # 结论：**index 只能用来判断「这一卷里有哪些章」，不能用来推断卷归属。**
+        # 卷归属由「我们请求的是哪个 volume_id」决定；全书位置由前面各卷的
+        # **实际章数累加**决定（这是唯一跨书都成立的口径）。
+        #
+        # 正确性靠两条更朴素的判据，它们与编码方式无关：
+        #   ① 每卷抓回的**章数**要与 volume_list 声明的 item_count 一致——
+        #      不一致说明分页/替换出了问题；
+        #   ② 各卷的 index **集合不能重叠**——重叠说明 volume_id 替换没生效，
+        #      每次都在抓同一卷。
         items, acc = [], 0
         targets = vols or [None]
+        seen_index: dict[int, str] = {}      # index -> 已归属的卷名
         for ordinal, v in enumerate(targets):
-            # **卷序号必须取 volume_list 里的 index 字段，不能用 enumerate 的下标。**
-            #
-            # 2026-12 用户实测：某书卷 2 抓回来的 index 是 50054、50053…
-            # 也就是 index = 卷的**全局序号** × 10000 + 卷内位置，而这个
-            # 全局序号并不从 0 开始（这本书的第二个卷 index 基数是 5）。
-            # 用 enumerate 的 0/1/2 去校验，第二条就报「index 不符」，
-            # 整批取数直接中止——卷同步、按卷更新、对账全部用不了。
-            vol_no = ordinal
-            if isinstance(v, dict) and isinstance(v.get("index"), int) \
-                    and not isinstance(v.get("index"), bool):
-                vol_no = v["index"]
-            # volume_id=\d* 兼容空参数值（\d+ 匹配不上会静默抓成当前卷）
+            vol_label = (v.get("volume_name") if isinstance(v, dict) else None) \
+                or f"第{ordinal + 1}卷"
             url = ch_url if v is None else re.sub(
                 r"volume_id=\d*", f"volume_id={v['volume_id']}", ch_url, count=1)
             res = await page.evaluate(_FETCH_ITEMS_JS, url)
             if res.get("error"):
                 raise RuntimeError(f"抓取章节列表失败: {res['error']}")
             got = res.get("items") or []
-            # 校验每条 index 的「卷序号」是否属于这一卷。取到的是本卷的
-            # 一组 index，它们必须共享同一个卷序号——否则说明 volume_id
-            # 替换没生效（又抓回了上一卷）。
-            got_vols = {it["index"] // VOLUME_INDEX_STRIDE for it in got
-                        if isinstance(it.get("index"), int)}
-            if len(got_vols) > 1:
+
+            # ① 章数对得上（拿不到 item_count 就跳过这条检查）
+            declared = v.get("item_count") if isinstance(v, dict) else None
+            if isinstance(declared, int) and not isinstance(declared, bool) \
+                    and declared and got and len(got) != declared:
                 raise RuntimeError(
-                    f"卷{vol_no + 1} 抓到跨多个卷的 index（{sorted(got_vols)}），"
-                    f"疑似 volume_id 替换未生效——中止以防错位")
-            if got_vols and vol_no not in got_vols:
-                # 单卷书（vols 为空）不校验：那时 index 就是卷内位置。
-                if vols:
-                    raise RuntimeError(
-                        f"卷{vol_no + 1} 抓回的 index 属于卷序号 "
-                        f"{sorted(got_vols)}，与卷列表声明的 {vol_no} 不符"
-                        f"（如 {[it['index'] for it in got][:3]}）——"
-                        f"疑似 volume_id 替换未生效或平台编号规则已变，"
-                        f"中止以防错位")
-            if v is not None and got and len(got) != (v.get("item_count") or len(got)):
-                logger.warning(f"  卷「{v.get('volume_name')}」抓到 {len(got)} 章，"
-                               f"与卷信息声明的 {v.get('item_count')} 不一致")
+                    f"卷「{vol_label}」抓到 {len(got)} 章，与卷列表声明的 "
+                    f"{declared} 章不符——分页或 volume_id 替换可能出了问题，"
+                    f"中止以防错位")
+
+            # ② index 不能跟前面某卷重叠（说明其实又抓回了同一卷）
             for it in got:
-                # 走 global_position 而不是内联公式: demo 里的多卷断言测的就是它，
-                # 内联一份等于断言盖不住生产路径（卷偏移算错=全书错位，代价极大）。
-                # 键用 vol_no（卷自己的 index 字段），不是 enumerate 下标。
-                it["pos"] = global_position(it["index"], {vol_no: acc})
+                idx = it.get("index")
+                if not isinstance(idx, int) or isinstance(idx, bool):
+                    continue
+                if idx in seen_index:
+                    raise RuntimeError(
+                        f"卷「{vol_label}」抓到的 index {idx} 已经属于"
+                        f"「{seen_index[idx]}」——volume_id 替换未生效，"
+                        f"每次都在抓同一卷。中止以防错位")
+
+            # 按 index 升序排好，再按「前面各卷实际章数之和」给出全书位置。
+            # 不用 global_position/index 进制：见上面那段说明。
+            got.sort(key=lambda it: it.get("index") or 0)
+            for k, it in enumerate(got, start=1):
+                it["pos"] = acc + k
+                if isinstance(it.get("index"), int) \
+                        and not isinstance(it.get("index"), bool):
+                    seen_index[it["index"]] = vol_label
                 if v is not None:
                     it["volume_id"] = v.get("volume_id")
                     it["volume_name"] = v.get("volume_name")
             items.extend(got)
             acc += len(got)
-        if not vols and any(it["index"] >= VOLUME_INDEX_STRIDE for it in items):
-            raise RuntimeError(
-                "抓到带卷偏移的 index 但没取到卷列表——多卷作品按单卷算会全错，"
-                "请重试（多为 volume_list 请求未捕获）")
         # 顺手检一次审核卡队列：这份数据刚抓到，检测是纯 CPU 的（实测
         # 5196 章 0.7 毫秒）。命中就警告 —— 这类故障不会自己好，而用户正要
         # 往队列里加章时正是最该知道的时刻。
@@ -7765,6 +7783,78 @@ async def cmd_probe_editor(book_id: str) -> int:
             await close_browser_safely(browser)
 
 
+@contextlib.asynccontextmanager
+async def chapter_manage_page(book_id: str, headless: bool = True):
+    """在章节管理页上跑一段逻辑的上下文：建浏览器 → 导航 → 交页面 → 收尾。
+
+    「卷同步核对」和「按卷更新」都要在同一页上做取数，两次各写一份启动/收尾
+    不仅重复，还会慢慢分叉（一处加了重试、另一处没加）。收尾放在 finally，
+    页面死掉也会关浏览器。
+
+    产出 page；导航失败时抛 RuntimeError，由调用方翻译成用户能看懂的提示。
+    """
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=headless)
+        page = await context.new_page()
+        try:
+            url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
+            if not await goto_with_login_retry(page, url):
+                raise RuntimeError("被重定向到登录页，登录状态可能已失效（请重新登录）")
+            await settle_page(page)
+            yield page
+            await save_auth(context)
+        finally:
+            await close_browser_safely(browser)
+
+
+async def fetch_one_volume_chapters(book_id: str, volume_name: str):
+    """只取**指定那一卷**的章节（含 editUrl），返回 (chapters, error)。
+
+    2026-12 用户提出的做法，比原来的「全书逐卷抓」简单得多也稳得多：
+
+      「只需要根据卷内的章节号，点击编辑，对章节名称和内容强制全部更新」
+
+    按卷更新本来就只关心**这一卷**，没必要把全书所有卷都抓一遍——抓全书
+    既慢，又要靠 index 进制推断卷归属（那个规则在不同书上还不一样，见
+    fetch_chapter_items 的说明）。只抓一卷就绕开了整个位置换算问题：
+    卷内的章节号 + editUrl 就够了，改哪章、改什么内容与「全书第几个位置」
+    完全无关。
+
+    做法：进章节管理页 → 在页面上切到目标卷 → 用 _extract_via_api 取当前卷
+    （它自带「接口首行 vs 页面首行」校验，能发现签名还停在上一卷）。
+    """
+    if not AUTH_FILE.exists():
+        return None, "尚未登录，请先运行 login"
+    try:
+        async with chapter_manage_page(book_id) as page:
+            info = await detect_volumes(page)
+            vols = [v for v in (info.get("volumes") or [])
+                    if isinstance(v, dict) and v.get("text")]
+            if not vols:
+                # 单卷书：不用切，当前卷就是唯一那卷
+                chapters = await _extract_via_api(page, book_id)
+                if chapters is None:
+                    return None, "读不到章节列表（页面结构可能已变）"
+                return chapters, None
+
+            display = resolve_volume_display_name(vols, volume_name)
+            if display is None:
+                return None, (f"平台上找不到卷「{volume_name}」。"
+                              f"现有卷：{'、'.join(v['text'] for v in vols)}")
+            if (info.get("currentVolume") or "") != display:
+                if not await select_volume(page, display):
+                    return None, f"切换到卷「{display}」失败。"
+                await page.wait_for_timeout(1200)
+
+            chapters = await _extract_via_api(page, book_id)
+            if chapters is None:
+                return None, (f"读不到卷「{display}」的章节列表"
+                              f"（可能签名还停在上一卷，或页面结构已变）")
+            return chapters, None
+    except RuntimeError as e:
+        return None, str(e)
+
+
 async def fetch_volume_snapshot(book_id: str):
     """拉平台章节 + 卷列表（只读）。返回 (items, volumes, error)。
 
@@ -7773,18 +7863,12 @@ async def fetch_volume_snapshot(book_id: str):
     """
     if not AUTH_FILE.exists():
         return None, None, "尚未登录，请先运行 login"
-    async with async_playwright() as p:
-        browser, context = await create_context(p, headless=True)
-        page = await context.new_page()
-        try:
-            url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
-            if not await goto_with_login_retry(page, url):
-                return None, None, "被重定向到登录页，登录状态可能已失效（请重新登录）"
+    try:
+        async with chapter_manage_page(book_id) as page:
             items, _sig, vols = await fetch_chapter_items(page, book_id)
-            await save_auth(context)
             return items, vols, None
-        finally:
-            await close_browser_safely(browser)
+    except RuntimeError as e:
+        return None, None, str(e)
 
 
 async def run_volume_update(directory: Path, book_id: str,
@@ -7798,14 +7882,18 @@ async def run_volume_update(directory: Path, book_id: str,
 
     run=False（默认）只出预览，什么都不写——与仓库「默认干跑」的约定一致。
 
-    流程：
+    流程（2026-12 按用户建议简化）：
       1. 本地解析卷文件 → 只取选中的那一卷
-      2. 拉平台章节（只读）→ volume_sync_plan 算出 changed 列表
-      3. run=True 时把 changed 转成 matched，交给 run_edit_batch 逐章改写
+      2. **只拉这一卷**的平台章节（带 editUrl）
+      3. 按卷内章节号匹配 → 标题/正文有差异的进 changed
+      4. run=True 时交给 run_edit_batch 逐章改写
 
-    为什么不用「上传新章」处理新增：平台的新建章只能进**当前选中的卷**，
-    而这里改的是已存在的章；新增章要走「按卷发布」模式，两者不能混。
-    所以本函数只改不增——new 一律列出来，交给用户决定怎么发。
+    为什么不抓全书：按卷更新只关心这一卷，全书抓取既慢，还要靠 index 进制
+    推断卷归属——而那个规则在不同书上不一致（有的书 index 带卷前缀、
+    有的只有卷内位置），是前面几次故障的根源。只抓一卷就完全绕开了位置换算。
+
+    为什么不用「上传新章」处理新增：新建章只能进平台当前选中的卷，且会
+    追加到末尾；那是「按卷发布」的活。本函数只改不增——new 只列出来。
 
     返回 dict：{ok, plan, summary, success, failed, fail_list, ...}
     """
@@ -7829,15 +7917,18 @@ async def run_volume_update(directory: Path, book_id: str,
                          f"可用：{'、'.join(v['name'] for v in volumes)}"}
     vols = vols
 
-    items, plvols, err = await fetch_volume_snapshot(book_id)
+    # 只拉这一卷。返回的 rows 已带 editUrl / status / cant_modify_reason，
+    # 可以直接喂给 run_edit_batch——不需要再经过全书级别的位置换算。
+    rows, err = await fetch_one_volume_chapters(book_id, volume_name)
     if err:
         expired = "登录" in err
         return {"ok": False, "error": err, **(
             {"sessionExpired": True} if expired else {})}
 
-    plan = volume_sync_plan(vols, items, load_sync_ledger(), book_id,
-                            verify_content=verify_content,
-                            platform_volumes=plvols)
+    # volume_sync_plan 接受「平台章节列表」；这里给它本卷的 rows 即可。
+    # 单卷视角下不需要 platform_volumes：rows 全部属于这一卷。
+    plan = volume_sync_plan(vols, rows, load_sync_ledger(), book_id,
+                            verify_content=verify_content)
     target = plan["volumes"][0] if plan.get("volumes") else {}
     changed = target.get("changed") or []
 
