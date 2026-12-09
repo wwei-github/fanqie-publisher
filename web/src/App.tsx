@@ -225,6 +225,76 @@ export function App() {
     }
   }, [bookId, dir, running, vocab.pickBookMsg, vocab.pickDirMsg]);
 
+  // 按卷更新：先只读预览 → 二次确认 → 真改写。
+  // 「先预览」不是可选项：改写已发布章会重新过审、读者可能收到更新，
+  // 而且没有撤销按钮。所以绝不直接 run=true。
+  const doVolumeUpdate = useCallback(async () => {
+    if (!bookId) { Message.warning(vocab.pickBookMsg); return; }
+    if (!dir) { Message.warning(vocab.pickDirMsg); return; }
+    if (!selectedVolume) { Message.warning('请先选择要更新的卷'); return; }
+    if (running) { Message.warning('有任务正在运行'); return; }
+
+    setBusy(true);
+    Message.info('正在生成更新预览（只读，不会改任何东西）…');
+    try {
+      const preview = await bridge.volumeUpdate(dir, bookId, selectedVolume, false);
+      if (!preview.ok) { Message.error(preview.error ?? '生成预览失败'); return; }
+
+      const changed = preview.changedCount ?? 0;
+      if (changed === 0) {
+        Message.success(`卷「${selectedVolume}」没有需要改写的章。`);
+        return;
+      }
+
+      const ok = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '确认按卷更新',
+          content: (
+            <div>
+              <div>卷「{selectedVolume}」将有 <b>{changed}</b> 章被改写。</div>
+              {(preview.newCount ?? 0) > 0 && (
+                <div style={{ marginTop: 6, color: 'var(--c-ink-soft)' }}>
+                  另有 {preview.newCount} 章本地有、平台上没有——这些不会被新增
+                  （新增章走「按卷发布」，且必须先在平台建好这一卷）。
+                </div>
+              )}
+              <div style={{ marginTop: 8, color: 'var(--c-sched-text)' }}>
+                已发布的章改写后要重新过审，读者可能收到更新。此操作不可撤销。
+              </div>
+            </div>
+          ),
+          okText: '确认改写',
+          cancelText: '先不改',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!ok) return;
+
+      const res = await bridge.volumeUpdate(dir, bookId, selectedVolume, true);
+      if (!res.ok) { Message.error(res.error ?? '更新失败'); return; }
+      if ((res.failed ?? 0) > 0) {
+        Modal.warning({
+          title: '更新结束',
+          content: (
+            <div>
+              <div>{res.summary}</div>
+              {res.failHint && (
+                <div style={{ marginTop: 8 }}>
+                  可在「按章节号筛选」里粘贴：<code>{res.failHint}</code>
+                </div>
+              )}
+            </div>
+          ),
+        });
+      } else {
+        Message.success(res.summary ?? '更新完成');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [bookId, dir, selectedVolume, running, vocab.pickBookMsg, vocab.pickDirMsg]);
+
   const doAudit = useCallback(async () => {
     if (!bookId) { Message.warning(vocab.pickBookMsg); return; }
     if (running) { Message.warning('有任务正在运行，等它结束再体检'); return; }
@@ -795,11 +865,22 @@ export function App() {
         </Button>
         <span style={{ width: 1, height: 20, background: 'var(--c-hairline)' }} />
         {mode === 'volume' && (
-          <Tooltip content="核对卷文件与平台上已有章节的差异：新增 / 待改写 / 未变 / 线上多余。只读，不改任何东西。">
-            <Button size="small" disabled={busy} onClick={() => void doVolumeSync()}>
-              核对卷同步
-            </Button>
-          </Tooltip>
+          <>
+            <Tooltip content="核对卷文件与平台上已有章节的差异：新增 / 待改写 / 未变 / 线上多余。只读，不改任何东西。">
+              <Button size="small" disabled={busy} onClick={() => void doVolumeSync()}>
+                核对卷同步
+              </Button>
+            </Tooltip>
+            <Tooltip content="把本地这一卷里有改动的章节改写回平台。先给预览，确认后才改；已发布章改写会重新过审，读者可能收到更新。">
+              <Button
+                size="small"
+                disabled={busy || !selectedVolume}
+                onClick={() => void doVolumeUpdate()}
+              >
+                按卷更新…
+              </Button>
+            </Tooltip>
+          </>
         )}
         <Tooltip content={vocab.tipAudit}>
           <Button size="small" onClick={() => void doAudit()} disabled={busy}>

@@ -1773,6 +1773,65 @@ def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
             "platform_volumes": vol_names, "totals": totals}
 
 
+def volume_update_matched(plan: dict, volume_name: str,
+                          volumes: list, book_id: str = "") -> list:
+    """把「按卷更新」的计划转成 run_edit_batch 需要的 matched 列表。
+
+    只取**待改写**（changed）的章——same 不动、unknown 未确认、new 不属
+    这个模式（新增章走「按卷发布」，因为新建章进不了指定的旧卷）。
+
+    matched 的形状与 match_chapters 完全一致：
+        [(local_idx, platform_ch, int_num, title, content), ...]
+    这样 run_edit_batch 一行不用改就能吃下这份计划。
+
+    为什么要从 volumes 里重新取 content：volume_sync_plan 只保留了摘要
+    （num/title/hash/platform），正文没往外带——那是刻意的，计划会经 JS 桥
+    传到前端，几百章正文有几十 MB。执行时按章号回本地取正文。
+
+    为什么 platform 那层还要过 api_items_to_rows：run_edit_batch 读的是
+    plat_ch["editUrl"] / ["status"] / ["cant_modify_reason"]，而
+    fetch_chapter_items 返回的是**接口原始 item**，没有 editUrl。
+    api_items_to_rows 负责补上它并判定可编辑性。不转这一步的话，每一章都会
+    因为 editUrl 为空被当成「不可编辑」跳过——看着像成功，其实一个字没改。
+    """
+    vol = next((v for v in volumes if v["name"] == volume_name), None)
+    if vol is None:
+        return []
+    by_num = {}
+    for i, (num, title, content) in enumerate(vol["items"]):
+        try:
+            by_num[int(num)] = (i, title, content)
+        except (TypeError, ValueError):
+            continue
+
+    target = next((v for v in (plan.get("volumes") or [])
+                   if v["name"] == volume_name), None)
+    if target is None:
+        return []
+
+    # 把该卷的平台原始 item 转成 run_edit_batch 认的行结构（补 editUrl）
+    raw = [e["platform"] for e in (target.get("changed") or [])
+           if e.get("platform")]
+    rows = api_items_to_rows(raw, book_id) if (raw and book_id) else []
+    row_by_num = {}
+    for r in rows:
+        cn = r.get("chapterNum")
+        if cn is not None:
+            row_by_num.setdefault(int(cn), r)
+
+    matched = []
+    for e in target.get("changed") or []:
+        n = e["num"]
+        if n not in by_num:
+            continue
+        idx, title, content = by_num[n]
+        plat = row_by_num.get(n) or e.get("platform") or {}
+        matched.append((idx, plat, n, title, content))
+    # 按章号升序：改写顺序稳定，日志与补传清单读起来一致
+    matched.sort(key=lambda m: m[2])
+    return matched
+
+
 def update_sync_ledger(ledger: dict, book_id: str, volumes: list,
                        *, synced_nums=None) -> dict:
     """同步成功之后更新台账。
@@ -7682,6 +7741,222 @@ async def cmd_probe_editor(book_id: str) -> int:
             await close_browser_safely(browser)
 
 
+async def fetch_volume_snapshot(book_id: str):
+    """拉平台章节 + 卷列表（只读）。返回 (items, volumes, error)。
+
+    「按卷更新」和「卷同步核对」都要这一份数据，两处各开一次浏览器不仅慢，
+    更麻烦的是两份代码会慢慢分叉——一处加了重试、另一处没加。
+    """
+    if not AUTH_FILE.exists():
+        return None, None, "尚未登录，请先运行 login"
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=True)
+        page = await context.new_page()
+        try:
+            url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
+            if not await goto_with_login_retry(page, url):
+                return None, None, "被重定向到登录页，登录状态可能已失效（请重新登录）"
+            items, _sig, vols = await fetch_chapter_items(page, book_id)
+            await save_auth(context)
+            return items, vols, None
+        finally:
+            await close_browser_safely(browser)
+
+
+async def run_volume_update(directory: Path, book_id: str,
+                            volume_name: str, *, run: bool = False,
+                            verify_content: bool = False,
+                            use_ai: bool = False,
+                            target_volume: str = "",
+                            progress_cb=None,
+                            cancel_check=None) -> dict:
+    """按卷更新：把本地该卷里**有改动**的章节改写回平台。
+
+    run=False（默认）只出预览，什么都不写——与仓库「默认干跑」的约定一致。
+
+    流程：
+      1. 本地解析卷文件 → 只取选中的那一卷
+      2. 拉平台章节（只读）→ volume_sync_plan 算出 changed 列表
+      3. run=True 时把 changed 转成 matched，交给 run_edit_batch 逐章改写
+
+    为什么不用「上传新章」处理新增：平台的新建章只能进**当前选中的卷**，
+    而这里改的是已存在的章；新增章要走「按卷发布」模式，两者不能混。
+    所以本函数只改不增——new 一律列出来，交给用户决定怎么发。
+
+    返回 dict：{ok, plan, summary, success, failed, fail_list, ...}
+    """
+    d = Path(directory or "")
+    if not directory or not d.is_dir():
+        return {"ok": False, "error": "目录不存在或不可读"}
+    files = get_md_files(d)
+    if not files:
+        return {"ok": False, "error": "目录中没有 .md/.txt 文件"}
+    volumes, problems = parse_volume_files(files)
+    if not volumes:
+        return {"ok": False,
+                "error": "没有可用的卷文件。章标题应形如 `# 第101章 标题`。",
+                "problems": problems}
+
+    # 只处理选中的那一卷：跨卷一次性改写会把别的卷也拖进来，风险大
+    vols = [v for v in volumes if v["name"] == volume_name]
+    if not vols:
+        return {"ok": False,
+                "error": f"本地卷文件里没有「{volume_name}」。"
+                         f"可用：{'、'.join(v['name'] for v in volumes)}"}
+    vols = vols
+
+    items, plvols, err = await fetch_volume_snapshot(book_id)
+    if err:
+        expired = "登录" in err
+        return {"ok": False, "error": err, **(
+            {"sessionExpired": True} if expired else {})}
+
+    plan = volume_sync_plan(vols, items, load_sync_ledger(), book_id,
+                            verify_content=verify_content,
+                            platform_volumes=plvols)
+    target = plan["volumes"][0] if plan.get("volumes") else {}
+    changed = target.get("changed") or []
+
+    base = {
+        "ok": True,
+        "volume": volume_name,
+        "plan": _json_plan_slim(plan),
+        "problems": problems,
+        "changedCount": len(changed),
+        "newCount": len(target.get("new") or []),
+        "sameCount": len(target.get("same") or []),
+        "unknownCount": len(target.get("unknown") or []),
+    }
+    if not run:
+        base["dryRun"] = True
+        base["summary"] = (f"预览：卷「{volume_name}」待改写 {len(changed)} 章，"
+                           f"新增 {base['newCount']} 章，未变 {base['sameCount']} 章")
+        return base
+    if not changed:
+        base["summary"] = f"卷「{volume_name}」没有需要改写的章。"
+        return base
+
+    matched = volume_update_matched(plan, volume_name, vols, book_id)
+    if not matched:
+        return {**base, "ok": False,
+                "error": "计划里有待改写章节，但没能构造出改写列表"
+                         "（可能缺少平台编辑入口）。请确认这些章未被锁定。"}
+
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=True)
+        page = await context.new_page()
+        try:
+            success, failed, skipped, fail_list = await run_edit_batch(
+                page, matched, use_ai=use_ai,
+                max_retries=load_config().get("max_retries", 2),
+                delay=load_config().get("delay_between_chapters", 3),
+                cancel_check=cancel_check,
+                progress_cb=progress_cb)
+            await save_auth(context)
+        finally:
+            await close_browser_safely(browser)
+
+    # 只把**真改写成功**的章记进台账；没成功就记账，下次会被误判成「未变」
+    synced = [m[2] for m in matched][:success] if success else []
+    if synced:
+        led = load_sync_ledger()
+        update_sync_ledger(led, book_id, vols, synced_nums=synced)
+        save_sync_ledger(led)
+
+    # fail_list 的标签形如「第61章 甲」，取章号压成可直接粘贴的表达式。
+    # 解析失败的直接跳过——不能因为一个标签格式不认识就让整份汇总报错。
+    fail_nums = []
+    for label, _reason in fail_list:
+        m = re.match(r"第(\d+)章", label or "")
+        if m:
+            fail_nums.append(int(m.group(1)))
+    return {
+        **base,
+        "success": success,
+        "failed": failed,
+        "skipped": skipped,
+        "summary": batch_summary_line(success, failed, skipped),
+        "failList": [list(x) for x in fail_list],
+        "failHint": compress_chapter_nums(fail_nums) if fail_nums else "",
+    }
+
+
+def _json_plan_slim(plan: dict) -> dict:
+    """计划瘦身：去掉正文/平台原始 item，只留前端需要的摘要。"""
+    out = {"totals": plan.get("totals") or {},
+           "online_only": [{"num": x["num"], "title": x.get("title")}
+                           for x in (plan.get("online_only") or [])],
+           "volumes": []}
+    for v in plan.get("volumes") or []:
+        out["volumes"].append({
+            "name": v["name"], "file": v["file"], "skipped": v["skipped"],
+            "existsInPlatform": v.get("exists_in_platform"),
+            "range": v.get("range"),
+            "new": [{"num": e["num"], "title": e["title"]}
+                    for e in (v.get("new") or [])],
+            "changed": [{"num": e["num"], "title": e["title"]}
+                        for e in (v.get("changed") or [])],
+            "unknown": [{"num": e["num"], "title": e["title"]}
+                        for e in (v.get("unknown") or [])],
+            "sameCount": len(v.get("same") or []),
+        })
+    return out
+
+
+async def cmd_volume_update(args) -> int:
+    """按卷更新的 CLI 入口。默认只预览，--run 才真改写。
+
+    退出码：0 正常；3 有内容需要处理（有待改写/新增）。
+    """
+    res = await run_volume_update(
+        args.directory, args.book_id, args.volume,
+        run=bool(getattr(args, "run", False)),
+        verify_content=bool(getattr(args, "verify_content", False)),
+        use_ai=bool(getattr(args, "use_ai", False)))
+
+    if not res.get("ok"):
+        logger.error(res.get("error") or "按卷更新失败")
+        for p in (res.get("problems") or []):
+            logger.warning("  " + p)
+        return 2
+
+    logger.info("=" * 56)
+    logger.info(f"  卷「{args.volume}」")
+    logger.info("=" * 56)
+    plan = res.get("plan") or {}
+    for v in plan.get("volumes") or []:
+        if v.get("range"):
+            logger.info(f"  第 {v['range'][0]}–{v['range'][1]} 章")
+        for label, key in (("待改写", "changed"), ("新增", "new"),
+                           ("未比对", "unknown")):
+            rows = v.get(key) or []
+            if rows:
+                nums = "、".join(f"第{r['num']}章" for r in rows[:10])
+                logger.info(f"    {label} {len(rows)} 章：{nums}"
+                            + (" …" if len(rows) > 10 else ""))
+        if v.get("sameCount"):
+            logger.info(f"    未变 {v['sameCount']} 章")
+        if v.get("existsInPlatform") is False:
+            logger.warning(f"    ⚠ 平台上没有叫「{v['name']}」的卷")
+    if plan.get("online_only"):
+        nums = compress_chapter_nums([x["num"] for x in plan["online_only"]])
+        logger.warning(f"  线上有而本地没有的章（不会被动）：{nums}")
+
+    logger.info("")
+    if res.get("dryRun"):
+        logger.info(f"  {res.get('summary')}")
+        logger.info("  这是预览。确认无误后加 --run 才会真的改写。")
+        logger.info("  注意：改写已发布章节会重新过审，读者可能收到更新。")
+        return 3 if (res.get("changedCount") or res.get("newCount")) else 0
+
+    logger.info(f"  {res.get('summary')}")
+    log_fail_list(res.get("failList") or [])
+    hint = res.get("failHint")
+    if hint:
+        logger.info(f"  失败章节号（可粘进「按章节号筛选」）：{hint}")
+    return 3 if (res.get("failed") or res.get("newCount")) else 0
+
+
 async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
     """卷文件 ↔ 平台章节的差异预览。**只读**：不改平台、不改台账。
 
@@ -7714,21 +7989,10 @@ async def cmd_volume_sync(directory: Path, book_id: str, args) -> int:
     for p in problems:
         logger.warning("  " + p)
 
-    if not AUTH_FILE.exists():
-        logger.error("尚未登录，请先运行 login")
+    items, _vols, err = await fetch_volume_snapshot(book_id)
+    if err:
+        logger.error(err)
         return 2
-    async with async_playwright() as p:
-        browser, context = await create_context(p, headless=True)
-        page = await context.new_page()
-        try:
-            url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
-            if not await goto_with_login_retry(page, url):
-                logger.error("被重定向到登录页，登录状态可能已失效（请重新登录）")
-                return 2
-            items, _sig, _vols = await fetch_chapter_items(page, book_id)
-            await save_auth(context)
-        finally:
-            await close_browser_safely(browser)
 
     ledger = load_sync_ledger()
     plan = volume_sync_plan(
@@ -8097,6 +8361,24 @@ def main():
                          "默认只比标题——接口没有正文字段，"
                          "标题相同的章会标成「未比对」")
 
+    # volume-update: 按卷更新（把本地该卷里有改动的章改写回平台）
+    vu = sub.add_parser(
+        "volume-update",
+        help="按卷更新：把本地某卷里有改动的章节改写回平台（默认只预览）")
+    vu.add_argument("directory", type=Path,
+                    help="卷文件夹：每个 .md/.txt 是一整卷，文件名是卷名")
+    vu.add_argument("--book-id", required=True, help=_H_BOOK_ID)
+    vu.add_argument("--volume", required=True, metavar="NAME",
+                    help="要更新的卷名（本地文件名去掉「第N卷」前缀后的部分，"
+                         "如「百道炼长生」）")
+    vu.add_argument("--run", action="store_true",
+                    help="真的改写到平台。不加只预览——改写已发布章要重新过审、"
+                         "读者可能收到更新")
+    vu.add_argument("--verify-content", action="store_true",
+                    help="标题相同也逐章比正文（慢，但能发现「只改正文没改标题」）")
+    vu.add_argument("--use-ai", action="store_true", help=_H_USE_AI)
+    vu.add_argument("--headless", action="store_true", help=_H_HEADLESS)
+
     # audit: 缺口体检（remap 的只读模式，单独给个名字更好找）
     ad = sub.add_parser("audit", help="缺口体检：按「谁能修」分段报告，只读")
     ad.add_argument("--book-id", help=_H_BOOK_ID)
@@ -8163,6 +8445,8 @@ def main():
     elif args.command == "volume-sync":
         sys.exit(asyncio.run(
             cmd_volume_sync(args.directory, args.book_id, args)))
+    elif args.command == "volume-update":
+        sys.exit(asyncio.run(cmd_volume_update(args)))
     elif args.command == "reschedule":
         asyncio.run(cmd_reschedule_cli(args))
     else:

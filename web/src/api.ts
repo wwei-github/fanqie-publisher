@@ -72,6 +72,13 @@ export const bridge = {
     call<import('./types').VolumeSyncResult>(
       'volume_sync', directory, bookId, verifyContent),
 
+  /** 按卷更新：run=false 只预览，run=true 才真的改写（会重新过审） */
+  volumeUpdate: (
+    directory: string, bookId: string, volume: string,
+    run = false, verifyContent = false) =>
+    call<import('./types').VolumeUpdateResult>(
+      'volume_update', directory, bookId, volume, run, verifyContent),
+
   previewSchedule: (count: number, start: string, time: string, perDay: number) =>
     call<import('./types').SchedulePreview>(
       'preview_schedule', count, start, time, perDay),

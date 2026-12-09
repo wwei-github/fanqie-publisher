@@ -144,6 +144,27 @@ export interface VolumeSyncResult {
   problems?: string[];
 }
 
+/** 按卷更新：预览与执行共用同一份返回，dryRun 区分 */
+export interface VolumeUpdateResult {
+  ok: boolean;
+  error?: string;
+  sessionExpired?: boolean;
+  volume?: string;
+  dryRun?: boolean;
+  plan?: VolumeSyncPlan;
+  problems?: string[];
+  changedCount?: number;
+  newCount?: number;
+  sameCount?: number;
+  unknownCount?: number;
+  success?: number;
+  failed?: number;
+  skipped?: number;
+  summary?: string;
+  failList?: [string, string][];
+  failHint?: string;
+}
+
 export interface SchedulePreview {
   ok: boolean;
   error?: string;

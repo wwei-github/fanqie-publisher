@@ -1,0 +1,117 @@
+# -*- coding: utf-8 -*-
+"""按卷更新：把本地某卷里有改动的章改写回平台。
+
+## 守的是什么
+
+「按卷更新」只做**改写**，不做新增——因为平台的新建章只能进当前选中的卷，
+而这里处理的是已存在的章。两者混在一起会造成：本该改写的没改、本该新增的
+落错卷。
+
+核心不变量：
+1. 只取 changed，不碰 same / unknown / new；
+2. 构造出的 matched 必须带 **editUrl**——否则 run_edit_batch 会把每一章都
+   当成「不可编辑」跳过，看着像成功、其实一个字没改（这是最容易静默失效的点）；
+3. 默认干跑（run=False 不写平台）；
+4. 台账只记**真改写成功**的章，否则下次会被误判成「未变」。
+
+运行:  python tests/test_volume_update.py
+"""
+import sys
+import tempfile
+from pathlib import Path
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import fanqie_upload as fu  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  PASS  {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+tmp = Path(tempfile.mkdtemp())
+vfile = tmp / "第二卷 百道炼长生.md"
+vfile.write_text(
+    "# 第61章 甲\n\n正文甲。\n\n# 第62章 乙\n\n正文乙。\n\n# 第63章 丙\n\n正文丙。\n",
+    encoding="utf-8")
+vols, _ = fu.parse_volume_files([vfile])
+BOOK = "b1"
+NAME = "百道炼长生"
+
+print("== 平台章 item（fetch_chapter_items 的原始形状，没有 editUrl） ==")
+# 61 标题不同 → 待改写
+# 62 标题相同 → 未变 / 未比对
+# 63 平台没有   → 新增
+platform = [
+    {"title": "第61章 旧标题", "item_id": "111", "index": 10001,
+     "display_status": 10, "volume_name": "百道炼长生"},
+    {"title": "第62章 乙", "item_id": "222", "index": 10002,
+     "display_status": 10, "volume_name": "百道炼长生"},
+]
+
+plan = fu.volume_sync_plan(vols, platform, {}, BOOK,
+                           platform_volumes=[{"volume_name": "百道炼长生"}])
+v = plan["volumes"][0]
+check("1 章待改写", len(v["changed"]) == 1, str(len(v["changed"])))
+check("1 章新增", len(v["new"]) == 1, str(len(v["new"])))
+check("待改写是第 61 章", v["changed"][0]["num"] == 61,
+      str([e["num"] for e in v["changed"]]))
+
+print("== 构造 matched：必须补上 editUrl ==")
+matched = fu.volume_update_matched(plan, NAME, vols, BOOK)
+check("只构造 1 条（只取 changed）", len(matched) == 1, str(len(matched)))
+if matched:
+    idx, plat, num, title, content = matched[0]
+    check("章号正确", num == 61, str(num))
+    check("标题来自本地", title == "甲", title)
+    check("正文来自本地", content == "正文甲。", content)
+    check("**有 editUrl**（否则会被当成不可编辑静默跳过）",
+          bool(plat.get("editUrl")), str(plat)[:80])
+
+print("== 卷名对不上时返回空，不瞎猜 ==")
+check("卷名不符 → 空列表",
+      fu.volume_update_matched(plan, "不存在的卷", vols, BOOK) == [])
+
+print("== 没有待改写时也是空 ==")
+plan2 = fu.volume_sync_plan(vols, [platform[1]], {}, BOOK,
+                            platform_volumes=[{"volume_name": NAME}])
+# 61/63 变成新增，62 未变 → changed 为空
+check("无 changed", not (plan2["volumes"][0]["changed"] or []),
+      str(plan2["volumes"][0]["changed"]))
+check("构造结果为空", fu.volume_update_matched(plan2, NAME, vols, BOOK) == [])
+
+print("== 默认干跑：run_update 不带 run 时不得碰平台 ==")
+src = (ROOT / "fanqie_upload.py").read_text(encoding="utf-8")
+check("run=False 提前返回", "if not run:" in src and "base[\"dryRun\"]" in src)
+check("CLI 默认不加 --run 就只预览",
+      'vu.add_argument("--run", action="store_true"' in src)
+check("预览时说明会重新过审", "会重新过审" in src)
+
+print("== 台账只记真改写成功的章 ==")
+led = {}
+fu.update_sync_ledger(led, BOOK, vols, synced_nums=[61])
+chs = led[BOOK]["volume_files"][vfile.name]["chapters"]
+check("只记第 61 章", list(chs.keys()) == ["61"], str(list(chs.keys())))
+check("没把未改的章记进去（否则下次误判成未变）",
+      "62" not in chs and "63" not in chs)
+
+print()
+if FAIL:
+    print(f"FAILED {FAIL}")
+    sys.exit(1)
+print(f"全部通过（{PASS} 断言）")

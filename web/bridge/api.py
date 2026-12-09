@@ -583,6 +583,46 @@ class Api:
             "problems": problems,
         })
 
+    def volume_update(self, directory: str, book_id: str, volume: str,
+                      run: bool = False, verify_content: bool = False,
+                      use_ai: bool = False):
+        """按卷更新：把本地某卷里有改动的章改写回平台。
+
+        run=False（默认）只出预览，什么都不写。
+        run=True 才真的改写——已发布章改写会重新过审、读者可能收到更新，
+        所以前端必须二次确认。
+
+        与 volume_sync 的区别：那个永远只读；这个能写。两者共用同一份
+        volume_sync_plan 判定，不各写一套「算哪些章要改」。
+        """
+        job_id = None
+        if run:
+            with self._lock:
+                if self._job and self._job.get("running"):
+                    return {"ok": False, "error": "已有任务在运行"}
+                self._cancel.clear()
+                job_id = int(time.time() * 1000)
+                self._job = {"id": job_id, "running": True,
+                             "mode": "volume-update"}
+        fut = self._submit(self._volume_update_impl(
+            directory, book_id, volume, run, verify_content, use_ai))
+        if run and job_id is not None:
+            fut.add_done_callback(
+                lambda f, jid=job_id: self._on_job_done(jid, f))
+        # pywebview 的方法本身同步返回 Promise；阻塞的是工作线程，UI 不受影响
+        return fut.result()
+
+    async def _volume_update_impl(self, directory, book_id, volume,
+                                  run, verify_content, use_ai):
+        res = await fu.run_volume_update(
+            Path(directory), book_id, volume,
+            run=bool(run), verify_content=bool(verify_content),
+            use_ai=bool(use_ai),
+            progress_cb=lambda done, tot: self.bus.push(
+                "progress", scope="batch", done=done, total=tot),
+            cancel_check=self._cancel.is_set)
+        return _jsonable(res)
+
     def volume_sync(self, directory: str, book_id: str, verify_content: bool = False):
         """卷文件 ↔ 平台章节的差异预览。**只读**，不改平台、不改台账。
 
