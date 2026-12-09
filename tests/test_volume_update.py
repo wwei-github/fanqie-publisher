@@ -114,6 +114,24 @@ if matched:
     check("**有 editUrl**（否则会被当成不可编辑静默跳过）",
           bool(plat.get("editUrl")), str(plat)[:80])
 
+print("== 行结构不能被二次转换（会让 editUrl 变 None） ==")
+# 2026-12 用户实测事故：按卷更新报告「成功 0 失败 0 跳过 N」，
+# 看着像跑完了，实际一个字没改。
+# 根因：单卷取数返回的是**已转换好的行**（有 editUrl、没有 item_id），
+# volume_update_matched 又对它调了一次 api_items_to_rows——那个函数读
+# item_id，行结构里没有，于是 editUrl 被抹成 None，每章都被当成
+# 「不可编辑」跳过。
+rows_shape = [{"title": "第61章 旧标题", "chapterNum": 61,
+               "editUrl": "/main/writer/1/publish/9/?enter_from=modifychapter",
+               "status": "已发布", "display_status": 1,
+               "cant_modify_reason": "", "pos": 1, "rowIndex": 0}]
+plan_rows = fu.volume_sync_plan(vols, rows_shape, {}, BOOK, force_all=True)
+m_rows = fu.volume_update_matched(plan_rows, NAME, vols, BOOK)
+check("行结构也能构造出 matched", len(m_rows) == 1, str(len(m_rows)))
+if m_rows:
+    check("editUrl 没有被二次转换抹掉",
+          bool(m_rows[0][1].get("editUrl")), str(m_rows[0][1])[:100])
+
 print("== 卷名对不上时返回空，不瞎猜 ==")
 check("卷名不符 → 空列表",
       fu.volume_update_matched(plan, "不存在的卷", vols, BOOK) == [])

@@ -1825,10 +1825,22 @@ def volume_update_matched(plan: dict, volume_name: str,
     if target is None:
         return []
 
-    # 把该卷的平台原始 item 转成 run_edit_batch 认的行结构（补 editUrl）
+    # 平台条目可能是两种形态，必须分清楚：
+    #   · 原始 item  —— fetch_chapter_items 的输出，**没有 editUrl**，要过
+    #                   api_items_to_rows 才有；
+    #   · 行结构     —— api_items_to_rows 的输出，已经有 editUrl。
+    #
+    # 「按卷更新」走单卷取数，传进来的是**已经转换好的行**（有 editUrl）。
+    # 早先这里无条件又转了一次：api_items_to_rows 读的是 item_id，而行结构
+    # 里只有 editUrl、没有 item_id，于是二次转换把 editUrl 抹成 None——
+    # 每一章都被 run_edit_batch 当成「不可编辑」跳过，汇总却是「成功 0
+    # 失败 0 跳过 N」，看着像跑完了，实际一个字没改（2026-12 用户实测）。
     raw = [e["platform"] for e in (target.get("changed") or [])
            if e.get("platform")]
-    rows = api_items_to_rows(raw, book_id) if (raw and book_id) else []
+    if raw and not any("editUrl" in (r or {}) for r in raw):
+        rows = api_items_to_rows(raw, book_id) if book_id else []
+    else:
+        rows = raw          # 已经是行结构，直接用
     row_by_num = {}
     for r in rows:
         cn = r.get("chapterNum")
