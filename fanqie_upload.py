@@ -4046,6 +4046,17 @@ async def fetch_chapter_items(page, book_id):
         items, acc = [], 0
         targets = vols or [None]
         for ordinal, v in enumerate(targets):
+            # **卷序号必须取 volume_list 里的 index 字段，不能用 enumerate 的下标。**
+            #
+            # 2026-12 用户实测：某书卷 2 抓回来的 index 是 50054、50053…
+            # 也就是 index = 卷的**全局序号** × 10000 + 卷内位置，而这个
+            # 全局序号并不从 0 开始（这本书的第二个卷 index 基数是 5）。
+            # 用 enumerate 的 0/1/2 去校验，第二条就报「index 不符」，
+            # 整批取数直接中止——卷同步、按卷更新、对账全部用不了。
+            vol_no = ordinal
+            if isinstance(v, dict) and isinstance(v.get("index"), int) \
+                    and not isinstance(v.get("index"), bool):
+                vol_no = v["index"]
             # volume_id=\d* 兼容空参数值（\d+ 匹配不上会静默抓成当前卷）
             url = ch_url if v is None else re.sub(
                 r"volume_id=\d*", f"volume_id={v['volume_id']}", ch_url, count=1)
@@ -4053,19 +4064,32 @@ async def fetch_chapter_items(page, book_id):
             if res.get("error"):
                 raise RuntimeError(f"抓取章节列表失败: {res['error']}")
             got = res.get("items") or []
-            bad = [it["index"] for it in got
-                   if it["index"] // VOLUME_INDEX_STRIDE != ordinal]
-            if bad:
+            # 校验每条 index 的「卷序号」是否属于这一卷。取到的是本卷的
+            # 一组 index，它们必须共享同一个卷序号——否则说明 volume_id
+            # 替换没生效（又抓回了上一卷）。
+            got_vols = {it["index"] // VOLUME_INDEX_STRIDE for it in got
+                        if isinstance(it.get("index"), int)}
+            if len(got_vols) > 1:
                 raise RuntimeError(
-                    f"卷{ordinal + 1} 抓回的 index 不符（如 {bad[:3]}），"
-                    f"疑似 volume_id 替换未生效或平台编号规则已变——中止以防错位")
+                    f"卷{vol_no + 1} 抓到跨多个卷的 index（{sorted(got_vols)}），"
+                    f"疑似 volume_id 替换未生效——中止以防错位")
+            if got_vols and vol_no not in got_vols:
+                # 单卷书（vols 为空）不校验：那时 index 就是卷内位置。
+                if vols:
+                    raise RuntimeError(
+                        f"卷{vol_no + 1} 抓回的 index 属于卷序号 "
+                        f"{sorted(got_vols)}，与卷列表声明的 {vol_no} 不符"
+                        f"（如 {[it['index'] for it in got][:3]}）——"
+                        f"疑似 volume_id 替换未生效或平台编号规则已变，"
+                        f"中止以防错位")
             if v is not None and got and len(got) != (v.get("item_count") or len(got)):
                 logger.warning(f"  卷「{v.get('volume_name')}」抓到 {len(got)} 章，"
                                f"与卷信息声明的 {v.get('item_count')} 不一致")
             for it in got:
                 # 走 global_position 而不是内联公式: demo 里的多卷断言测的就是它，
-                # 内联一份等于断言盖不住生产路径（卷偏移算错=全书错位，代价极大）
-                it["pos"] = global_position(it["index"], {ordinal: acc})
+                # 内联一份等于断言盖不住生产路径（卷偏移算错=全书错位，代价极大）。
+                # 键用 vol_no（卷自己的 index 字段），不是 enumerate 下标。
+                it["pos"] = global_position(it["index"], {vol_no: acc})
                 if v is not None:
                     it["volume_id"] = v.get("volume_id")
                     it["volume_name"] = v.get("volume_name")

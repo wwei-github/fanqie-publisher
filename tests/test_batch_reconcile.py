@@ -201,6 +201,16 @@ check("单卷等同 index", global_position(50, {0: 0}) == 50)
 check("未知卷序号不炸", global_position(90001, OFF) == 1)
 check("stride 常量", VOLUME_INDEX_STRIDE == 10000)
 
+print("== 卷序号不一定从 0 开始（2026-12 用户实测，曾让整批取数中止） ==")
+# 某书第二卷抓回的 index 是 50054、50053…，即卷的**全局序号**是 5。
+# 用 enumerate 的 0/1/2 去校验会报「卷2 抓回的 index 不符」并中止；
+# 必须取 volume_list 里每个卷自己的 index 字段。
+OFF5 = {3: 0, 5: 120}          # 卷序号 3 → 全书起点 0；卷序号 5 → 起点 120
+check("卷序号 3 首章 -> 全书第 1 位", global_position(30001, OFF5) == 1)
+check("卷序号 5 首章 -> 全书第 121 位", global_position(50001, OFF5) == 121)
+check("卷序号 5 的 50054 -> 全书第 174 位",
+      global_position(50054, OFF5) == 174)
+
 print("== 多卷: 体检按全书位置判定 ==")
 mv = [
     # 卷1: 位置 1、2 装第1、2章 —— 正常

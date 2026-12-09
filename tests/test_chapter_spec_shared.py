@@ -126,9 +126,16 @@ print("== 多卷位置公式只能有一份 ==")
 # demo 里那两条多卷断言测的是 global_position，但生产路径曾内联同一个公式，
 # 等于断言盖不住真正跑的代码。卷偏移算错 = 全书错位，代价极大。
 check("fetch_chapter_items 走 global_position",
-      'it["pos"] = global_position(it["index"], {ordinal: acc})' in _FU)
+      'it["pos"] = global_position(it["index"], {vol_no: acc})' in _FU)
 check("生产路径不再内联公式",
       'acc + it["index"] % VOLUME_INDEX_STRIDE' not in _FU)
+# 卷序号必须取 volume_list 的 index 字段。2026-12 用户实测：某书卷 2 抓回的
+# index 是 50054（全局卷序号 5 × 10000 + 卷内位置），用 enumerate 的 0/1/2
+# 去校验会直接报「index 不符」并中止整批取数。
+check("卷序号取自 volume_list 的 index 而非 enumerate 下标",
+      'vol_no = v["index"]' in _FU)
+check("位置换算的键与校验都用 vol_no",
+      '{vol_no: acc}' in _FU)
 
 print()
 if FAILED:
