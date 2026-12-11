@@ -54,29 +54,44 @@ d = Path(tempfile.mkdtemp())
 (d / "第二卷 百道炼长生.md").write_text("# 第2章 二\n\n正文\n", encoding="utf-8")
 (d / "第三卷 孤城祭山河.md").write_text("# 第3章 三\n\n正文\n", encoding="utf-8")
 
-PARAMS = {"volume_files": True, "directory": str(d)}
+# 多卷时必须指明这一批发哪一卷（只有一卷时才自动取）。首次那批测试用
+# targetVolume 显式指定，模拟用户已经在「这一批发哪一卷」里选了卷。
+PARAMS = {"volume_files": True, "directory": str(d),
+          "targetVolume": "百道炼长生"}
 
 
-def run_with(vols, items=None):
+def run_with(vols, items=None, params=None):
     a = bridge.Api()
 
     async def fake_fetch(book_id):
         return (items if items is not None else []), None, vols
 
     a._fetch_platform_items = fake_fetch
-    return asyncio.run(a._preflight_volumes("b1", PARAMS))
+    return asyncio.run(a._preflight_volumes("b1", params or PARAMS))
 
 
-print("== 三卷都在平台 → 放行 ==")
+print("== 三卷都在平台、且已选一卷 → 放行 ==")
 r = run_with([{"volume_name": n} for n in ("青萍起微末", "百道炼长生", "孤城祭山河")])
 check("放行", r is None, str(r)[:80])
+
+print("== 多卷但没指定发哪一卷 → 必须拦下（不能平铺成一批） ==")
+# 这是 resolve_batch_volume 的核心约束：凭空挑一卷等于把别的卷的章一起
+# 建进这一卷，卷归属发完就改不回来（2026-12「三卷全进第一卷」）。
+r = run_with([{"volume_name": "青萍起微末"}],
+             params={"volume_files": True, "directory": str(d)})
+check("拦下", r is not None and r.get("ok") is False, str(r)[:60])
+if r:
+    check("说清要先选一卷", "选这一批发哪一卷" in r["error"], r["error"][:80])
+    check("列出本地可用的卷",
+          "百道炼长生" in r["error"] and "孤城祭山河" in r["error"],
+          r["error"][:80])
 
 print("== 平台只有第一卷（正是那次事故）→ 必须拦下 ==")
 r = run_with([{"volume_name": "青萍起微末"}])
 check("拦下", r is not None and r.get("ok") is False, str(r)[:60])
 if r:
-    check("列出缺少的卷", set(r.get("missingVolumes") or [])
-          == {"百道炼长生", "孤城祭山河"}, str(r.get("missingVolumes")))
+    check("列出缺少的卷", set(r.get("missingVolumes") or []) == {"百道炼长生"},
+          str(r.get("missingVolumes")))
     check("列出平台现有卷", r.get("platformVolumes") == ["青萍起微末"],
           str(r.get("platformVolumes")))
     check("说明会落进别的卷", "落进" in r["error"] or "末尾" in r["error"],
@@ -87,23 +102,19 @@ print("== 平台卷名带「第N卷：」前缀也要认得出来（2026-12 真�
 # 只规范化本地一边等于永远对不上——用户会看到「平台明明有这个卷却报缺」。
 r = run_with([{"volume_name": "第一卷：青萍起微末"},
               {"volume_name": "第二卷：百道炼长生"}])
-check("只报真正缺的那一卷", r is not None
-      and r.get("missingVolumes") == ["孤城祭山河"],
+check("平台有这一卷（带前缀）→ 放行", r is None, str(r)[:80])
+r = run_with([{"volume_name": "第一卷：青萍起微末"}])
+check("平台没有这一卷 → 报缺", r is not None
+      and r.get("missingVolumes") == ["百道炼长生"],
       str(r.get("missingVolumes") if r else None))
-r = run_with([{"volume_name": "第一卷：青萍起微末"},
-              {"volume_name": "第二卷：百道炼长生"},
-              {"volume_name": "第三卷：孤城祭山河"}])
-check("三卷带前缀也齐全 → 放行", r is None, str(r)[:80])
 
 print("== 语义要点：规范化只去前缀与空白，不做模糊匹配 ==")
 # 尾随空格会被 strip 掉（合理——那多半是手滑），但**名字不同必须报缺**。
-r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生"},
-              {"volume_name": "孤城祭山河 "}])
+r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生 "}])
 check("尾随空格视为同一个卷（strip 后相等）", r is None, str(r)[:60])
-r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生"},
-              {"volume_name": "孤城祭山"}])
+r = run_with([{"volume_name": "青萍起微末"}, {"volume_name": "百道炼长生啊"}])
 check("名字真的不同 → 报缺", r is not None
-      and "孤城祭山河" in (r.get("missingVolumes") or []),
+      and "百道炼长生" in (r.get("missingVolumes") or []),
       str(r.get("missingVolumes") if r else None))
 
 print("== 单卷书（平台没有卷列表）→ 放行 ==")
@@ -151,8 +162,8 @@ check("真的不存在的卷返回 None",
 check("空名返回 None", _fu.resolve_volume_display_name(_vols, "") is None)
 
 print("== 建章之前必须先切到目标卷（2026-12 事故的根因） ==")
-# 平台新建章节页**没有卷选择器**，新章进的是「章节管理页当前选中的卷」。
-# 用户实测：平台建了两卷，上传第二卷的章，结果全进了第一卷（默认卷）。
+# 新章进的是**当前选中那一卷**。用户实测：平台建了两卷，上传第二卷的章，
+# 结果全进了第一卷（默认卷）——选择器留着上一次的选择，或者干脆没切。
 # 所以必须在建章之前把平台切过去；切不过去就中止，别建到错误的地方。
 _src = (ROOT / "fanqie_upload.py").read_text(encoding="utf-8")
 check("有 prepare_target_volume",
@@ -179,6 +190,51 @@ check("弹窗内点击也用真实鼠标（合成事件不生效）",
       "await page.mouse.click(target[" in _src
       and "await page.mouse.click(okBtn[" in _src)
 
+print("== 只发一卷时，只核对这一卷（别把还没建的后续卷也拦下来） ==")
+# 用户的实际节奏是一卷一卷发：第一卷发了，第二、三卷还没在平台建。
+# 若按「本地所有卷都必须存在」去拦，这属于正常排期，却会被误判成缺卷。
+a2 = bridge.Api()
+
+async def only_first(book_id):
+    return [], None, [{"volume_name": "第一卷：青萍起微末"}]
+
+a2._fetch_platform_items = only_first
+r = asyncio.run(a2._preflight_volumes(
+    "b1", {"volume_files": True, "directory": str(d),
+           "targetVolume": "青萍起微末"}))
+check("只发第一卷、平台只有第一卷 → 放行", r is None, str(r)[:80])
+r = asyncio.run(a2._preflight_volumes(
+    "b1", {"volume_files": True, "directory": str(d),
+           "targetVolume": "百道炼长生"}))
+check("目标卷平台没有 → 只报这一卷", r is not None
+      and r.get("missingVolumes") == ["百道炼长生"],
+      str(r.get("missingVolumes") if r else None))
+r = asyncio.run(a2._preflight_volumes(
+    "b1", {"volume_files": True, "directory": str(d),
+           "targetVolume": "根本没有"}))
+check("目标卷本地也没有 → 先报本地缺（不必开浏览器）",
+      r is not None and "没有叫" in r["error"], str(r)[:60])
+
+print("== 三个入口共用同一份「这一批发哪一卷」判定 ==")
+# 各写一份的下场是：同一个本地目录、同一个平台状态，三个入口发出去的
+# 是不同的章（或一个能跑、一个报错）。
+_gsrc = (ROOT / "fanqie_gui.py").read_text(encoding="utf-8")
+_bsrc = (ROOT / "web" / "bridge" / "api.py").read_text(encoding="utf-8")
+_csrc = (ROOT / "fanqie_upload.py").read_text(encoding="utf-8")
+check("核心有 resolve_batch_volume",
+      "def resolve_batch_volume(" in _csrc)
+check("CLI 用它", "resolve_batch_volume(\n            volumes, getattr(args, \"volume\", None))"
+      in _csrc)
+check("GUI 用它", "resolve_batch_volume(\n                local_vols, self._get_selected_volume())"
+      in _gsrc)
+check("Web 用它", "fu.resolve_batch_volume(" in _bsrc)
+check("单卷自动选中不要求指定",
+      "if len(names) == 1:" in _csrc)
+check("GUI 卷模式下拉用本地卷名（平台只有一卷时不显示）",
+      "self._show_local_volumes(" in _gsrc)
+check("GUI 没选但只有一卷时能继续",
+      "resolve_batch_volume(" in _gsrc and "未选择分卷" in _gsrc)
+
 print("== 执行时只解析选中的那一卷 ==")
 a3 = bridge.Api()
 r3, err3 = a3._parse_for_run({"directory": str(d), "volume_files": True,
@@ -188,9 +244,28 @@ r4, err4 = a3._parse_for_run({"directory": str(d), "volume_files": True,
                               "targetVolume": "不存在的卷"})
 check("卷名不存在时明确报错", r4 is None and "没有叫" in (err4 or ""),
       str(err4)[:60])
-r5, _ = a3._parse_for_run({"directory": str(d), "volume_files": True})
-check("不指定卷时拿全部（兼容单卷用法）", r5 is not None and len(r5) == 3,
-      str(len(r5 or [])))
+r5, err5 = a3._parse_for_run({"directory": str(d), "volume_files": True})
+check("多卷不指定 → 报错而不是把三卷平铺",
+      r5 is None and "选这一批发哪一卷" in (err5 or ""), str(err5)[:80])
+
+print("== 单卷作品：不指定也要能发（按卷发布不该把单卷堵死） ==")
+# 平台上只有一卷时 GUI 的分卷下拉根本不显示，若仍强制选卷，单卷作品就
+# 完全用不了按卷发布——而它本来就不存在「混卷」风险。
+d1 = Path(tempfile.mkdtemp())
+(d1 / "第一卷 青萍起微末.md").write_text(
+    "# 第1章 一\n\n正文\n# 第2章 二\n\n正文\n", encoding="utf-8")
+a4 = bridge.Api()
+r6, err6 = a4._parse_for_run({"directory": str(d1), "volume_files": True})
+check("单卷不指定 → 直接用那一卷", r6 is not None and len(r6) == 2,
+      str(err6)[:60])
+
+async def single_vol(book_id):
+    return [], None, [{"volume_name": "第一卷：青萍起微末"}]
+
+a4._fetch_platform_items = single_vol
+r7 = asyncio.run(a4._preflight_volumes(
+    "b1", {"volume_files": True, "directory": str(d1)}))
+check("单卷不指定 → 前置核对也放行", r7 is None, str(r7)[:80])
 
 print("== 源码级：上传路径必须调用这道门 ==")
 src = (ROOT / "web" / "bridge" / "api.py").read_text(encoding="utf-8")
