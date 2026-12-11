@@ -19,6 +19,7 @@ const EMPTY_VOCAB: Vocab = {
   btnRemap: '', btnClean: '', tipAudit: '', tipFixSched: '', tipRemap: '',
   tipClean: '', bookPlaceholder: '', loginFirstMsg: '', pickBookMsg: '',
   pickDirMsg: '', bookEmptyHint: '', sectionHelp: {}, auditCleanLine: '',
+  failHintPrefix: '',
 };
 
 function todayPlus(days: number): string {
@@ -79,6 +80,13 @@ export function App() {
   const [loginWaiting, setLoginWaiting] = useState(false);
 
   const cursorRef = useRef(0);
+  // 已汇报过的事件序号。events 只追加不清空，靠这两个游标保证「一条 result
+  // 只弹一次弹窗、一条 alert/error 只打扰一次」（见下面的去重 effect）。
+  const lastResultSeqRef = useRef(0);
+  const lastNoticeSeqRef = useRef(0);
+  // 当前这批干的是什么活。结果弹窗的标题要用它——过去写死「未能开始上传」，
+  // 于是「章节重排失败」也弹「未能开始上传」，用户以为点错了按钮。
+  const jobLabelRef = useRef('上传');
 
   // ---- 初始化 ----
   useEffect(() => {
@@ -106,6 +114,13 @@ export function App() {
   // ---- 事件轮询 ----
   // pywebview 的 api 方法在独立线程执行，Python 侧不主动 push；前端定时拉。
   // 150ms 是「进度条看起来是连续的」与「不把桥打满」之间的折中。
+  //
+  // ⚠ 这个 effect 只负责「收事件」。**不要在这里直接弹窗**：事件是历史，
+  // 一批跑完后后端还会继续推日志（保存登录态、重拉队尾……），而这里每拍
+  // 都会重新执行。曾经把 result/alert/error 的弹窗写在这，结果是——第二个
+  // 批次一开始，第一条日志就把第一个批次的「任务结束」框又弹一遍，54 章
+  // 弹 55 次、每个各带一层遮罩，用户得一个个点掉。现在除了 progress（纯
+  // 状态，重复设置无害），其余一律交给下面的去重 effect。
   useEffect(() => {
     const timer = window.setInterval(async () => {
       try {
@@ -116,12 +131,6 @@ export function App() {
           for (const e of r.events) {
             if (e.kind === 'progress' && e.scope === 'batch') {
               setProgress({ done: e.done ?? 0, total: e.total ?? 0 });
-            }
-            if (e.kind === 'alert' && e.title) {
-              Modal.warning({ title: String(e.title), content: String(e.message ?? '') });
-            }
-            if (e.kind === 'error' && e.message) {
-              Message.error(String(e.message));
             }
           }
         }
@@ -281,7 +290,7 @@ export function App() {
               <div>{res.summary}</div>
               {res.failHint && (
                 <div style={{ marginTop: 8 }}>
-                  可在「按章节号筛选」里粘贴：<code>{res.failHint}</code>
+                  {vocab.failHintPrefix}<code>{res.failHint}</code>
                 </div>
               )}
             </div>
@@ -325,7 +334,10 @@ export function App() {
       Message.warning(vocab.pickDirMsg);
       return;
     }
-    if (mode === 'volume' && !selectedVolume) {
+    // 只有一卷时不用选：那不是"两个卷里挑一个"，而是唯一选项（后端
+    // resolve_batch_volume 也认这条）。强制选会把单卷作品的按卷发布堵死。
+    if (mode === 'volume' && !selectedVolume
+        && (scan?.volumes?.length ?? 0) > 1) {
       Message.warning('请先在「这一批发哪一卷」里选择要上传的卷——'
         + '不选的话卷归属不可控，会全部落进平台的默认卷。');
       return;
@@ -373,17 +385,20 @@ export function App() {
     const params: Record<string, unknown> = {
       mode, bookId, headless, useAi, ...filter,
     };
-    // 卷模式：必须明确告诉后端「这批章进哪一卷」。平台新建页没有卷选择器，
-    // 新章进的是平台当前选中的卷——后端会在建章之前把平台切过去。
-    // 不传的话整卷会落进默认的第一卷（2026-12 实测事故）。
+    // 卷模式：告诉后端「这批章进哪一卷」。新建页左上角虽能选卷，但页面上次
+    // 选的是哪卷不可预知——后端会在建章之前切到这一卷并回读确认。
+    // 只有一卷时传空即可：后端用 resolve_batch_volume 自动取那唯一一卷
+    // （强制选卷会把单卷作品整个堵死——它的平台卷下拉根本不显示）。
     if (mode === 'volume') {
-      params.targetVolume = selectedVolume || '';
+      params.targetVolume = selectedVolume
+        || (scan?.volumes?.length === 1 ? scan.volumes[0].name : '');
     }
     if (mode === 'schedule') params.schedule = schedulePreview?.slots ?? [];
     if (mode === 'edit' || mode === 'reschedule') {
       params.platformChapters = platformChapters;
     }
 
+    jobLabelRef.current = mode === 'edit' ? '修改' : '上传';
     setRunning(true);
     try {
       const r = await bridge.startRun(params);
@@ -434,11 +449,24 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, bookId]);
 
-  // 任务结束后刷新状态（批量结果从 event 的 result 获得）
+  // 任务结束后汇报结果。**按事件序号去重**：同一条 result 只处理一次。
+  //
+  // 为什么必须去重（2026-12 实测）：这个 effect 依赖 events，而 events 只追加
+  // 从不清空。若只取「最后一条 result」而不记「处理过哪几条」，那么第二个批次
+  // 一开始推的第一条日志就会让 effect 重跑，把**第一个批次的完成框再弹一遍**
+  // ——54 章弹 55 次，每个 Modal 各带一层遮罩，用户得一个个点掉；而且末尾
+  // 每次都会 setRunning(false)，第二个批次跑到一半界面就以为任务结束了。
   useEffect(() => {
-    const last = [...events].reverse().find((e) => e.kind === 'result');
-    if (!last) return;
-    const res = last as unknown as RunResult;
+    const pending = events.filter(
+      (e) => e.kind === 'result' && typeof e.seq === 'number' && e.seq > lastResultSeqRef.current,
+    );
+    if (!pending.length) return;
+    // 一次轮询可能带回多条（极端情况下），只汇报最新那条：中间那条的结论
+    // 已被后面的覆盖，再弹一次只是噪音。
+    for (const e of pending) {
+      lastResultSeqRef.current = Math.max(lastResultSeqRef.current, e.seq);
+    }
+    const res = pending[pending.length - 1] as unknown as RunResult;
     const hasCounts = typeof res.success === 'number';
     const hardError = res.ok === false && Boolean(res.error);
     // 一开始就失败（切卷失败、卷名不符等）时，后端会同时给出 success:0 和
@@ -446,12 +474,16 @@ export function App() {
     // 用户只会觉得「工具直接退出了」（2026-12 实测）。
     if (hasCounts && hardError && (res.success ?? 0) === 0) {
       Modal.error({
-        title: '未能开始上传',
+        title: `未能开始${jobLabelRef.current}`,
         content: <div style={{ whiteSpace: 'pre-wrap' }}>{res.error}</div>,
       });
     } else if (hasCounts) {
       const failed = res.failed ?? 0;
-      const summary = res.summary ?? `完成：成功 ${res.success}，失败 ${failed}`;
+      // 摘要措辞来自核心（upload_done_message）——后端每条 result 都带
+      // summary，这里只是兜底；**别在 TS 里重写一份中文**，那就会漂成第三个
+      // 版本。真拿不到就报数，不判断「是不是好消息」。
+      const summary = res.summary
+        ?? `成功 ${res.success} 章${failed ? `，失败 ${failed} 章` : ''}`;
       if (failed > 0) {
         Modal.warning({
           title: '任务结束',
@@ -465,7 +497,7 @@ export function App() {
               )}
               {res.failHint && (
                 <div style={{ marginTop: 8 }}>
-                  可在「按章节号筛选」里粘贴：<code>{res.failHint}</code>
+                  {vocab.failHintPrefix}<code>{res.failHint}</code>
                 </div>
               )}
             </div>
@@ -479,12 +511,32 @@ export function App() {
       // 没有 success 字段。必须显式弹出来：这类拦截是**防止章节落到错误的卷**，
       // 悄悄吞掉的话用户只会看到任务闪一下就没了，然后以为发完了。
       Modal.error({
-        title: '未能开始上传',
+        title: `未能开始${jobLabelRef.current}`,
         content: <div style={{ whiteSpace: 'pre-wrap' }}>{res.error}</div>,
       });
     }
     setRunning(false);
     setBusy(false);
+  }, [events]);
+
+  // alert / error 事件同样按序号去重：它们是「后端希望用户知道」的一次性
+  // 通知，重复弹就是重复打扰。error 优先走 Message（3 秒自动消失）而不是
+  // Modal —— 一次失败通常还会紧跟一条带完整理由的 result，两者叠起来
+  // 就是「一个 toast + 一个模态框」两窗，用户会以为出了两件事。
+  useEffect(() => {
+    const pending = events.filter(
+      (e) => (e.kind === 'alert' || e.kind === 'error')
+        && typeof e.seq === 'number' && e.seq > lastNoticeSeqRef.current,
+    );
+    if (!pending.length) return;
+    for (const e of pending) {
+      lastNoticeSeqRef.current = Math.max(lastNoticeSeqRef.current, e.seq);
+      if (e.kind === 'alert' && e.title) {
+        Modal.warning({ title: String(e.title), content: String(e.message ?? '') });
+      } else if (e.kind === 'error' && e.message) {
+        Message.error(String(e.message));
+      }
+    }
   }, [events]);
 
   // 排期预览
@@ -543,6 +595,7 @@ export function App() {
       if (!ok) return;
       const a = await bridge.applyFixSchedule(bookId, plan, volume);
       if (!a.ok) { Message.error(a.error ?? '修复失败'); return; }
+      jobLabelRef.current = '修复排期';
       setRunning(true);
     } finally {
       setBusy(false);
@@ -577,6 +630,7 @@ export function App() {
         bookId, directory: dir, run: true, includePublished: false,
       });
       if (!r.ok) { Message.error(r.error ?? '重排失败'); return; }
+      jobLabelRef.current = '章节重排';
       setRunning(true);
     } finally {
       setBusy(false);
@@ -605,6 +659,7 @@ export function App() {
       if (!ok) return;
       const r = await bridge.runCleanDrafts({ bookId, directory: dir });
       if (!r.ok) { Message.error(r.error ?? '清理失败'); return; }
+      jobLabelRef.current = '清空草稿箱';
       setRunning(true);
     } finally {
       setBusy(false);
@@ -805,7 +860,9 @@ export function App() {
               <div className="card-title">这一批发哪一卷</div>
               <Select
                 style={{ width: '100%' }}
-                placeholder="请选择要上传的卷（必选）"
+                placeholder={(scan?.volumes?.length ?? 0) > 1
+                  ? '请选择要上传的卷（必选）'
+                  : '只有一卷，自动就用它'}
                 value={selectedVolume || undefined}
                 onChange={(v) => setSelectedVolume(String(v))}
                 disabled={busy || running}
@@ -815,11 +872,11 @@ export function App() {
                 }))}
               />
               <div style={{ marginTop: 8, fontSize: 12, color: 'var(--c-ink-soft)' }}>
-                番茄的新建章节页没有卷选择器——新章进的是平台上<b>当前选中的那一卷</b>。
-                所以工具会先切到这一卷，再开始建章。卷名必须与平台上完全一致，
+                番茄的新建章节页左上角能选卷，新章进的是<b>当前选中的那一卷</b>。
+                所以工具会先切到这一卷、回读确认，再开始建章。卷名必须与平台上完全一致，
                 否则会在开始前就拦下。
               </div>
-              {!selectedVolume && (scan?.volumes?.length ?? 0) > 0 && (
+              {!selectedVolume && (scan?.volumes?.length ?? 0) > 1 && (
                 <Alert
                   style={{ marginTop: 8 }}
                   type="warning"
@@ -955,7 +1012,7 @@ function VolumeSyncView({ plan }: { plan: VolumeSyncPlan }) {
             <Alert
               style={{ marginTop: 6 }}
               type="error"
-              content={`平台上没有叫「${v.name}」的卷（平台现有：${plan.platformVolumes.join('、') || '无'}）。工具不能建卷——请先在网页端建好这一卷，否则这些章会追加到全书末尾、落进别的卷。`}
+              content={`平台上没有叫「${v.name}」的卷（平台现有：${plan.platformVolumes.join('、') || '无'}）。工具不能建卷——请先在网页端建好这一卷，否则发布时会被拦下（新章只能进平台上已有的卷）。`}
             />
           )}
           {!v.skipped && (
@@ -985,7 +1042,7 @@ function VolumeSyncView({ plan }: { plan: VolumeSyncPlan }) {
       )}
       {t.new > 0 && (
         <div style={{ marginTop: 8, fontSize: 12, color: 'var(--c-ink-soft)' }}>
-          新增章会追加到全书末尾（新建章不能指定卷）。卷 1/2/3 都还没上线时依次发即得正确归属。
+          新增章要用「按卷发布」发，一次选定一卷：新章进的是平台当前选中的那一卷。卷 1/2/3 依次发时逐次选卷，归属才正确。
         </div>
       )}
       {none && <div style={{ color: 'var(--c-ok)' }}>✓ 本地与平台一致，没有需要处理的内容。</div>}

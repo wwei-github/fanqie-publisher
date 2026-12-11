@@ -27,6 +27,7 @@ try:
     from fanqie_upload import (
         load_config,
         parse_md_files, get_md_files, strip_md_formatting, parse_volume_files,
+        volume_name_from_path, resolve_batch_volume,
         deduplicate_titles, compute_schedule, validate_times,
         parse_chapter_spec, filter_by_chapter_spec, parse_time_spec,
         parse_datetime, TIMER_INPUT_FORMATS,
@@ -34,7 +35,7 @@ try:
         AUDIT_CLEAN_LINE, audit_position_counts,
         review_block_headline, review_block_where, AUDIT_SEG_CLEAN,
         schedule_order_warning, review_block_never_passes, order_break_line,
-        batch_summary_line,
+        batch_summary_line, upload_done_message,
         reader_view_around, review_status_lines, schedule_order_lines,
         queue_state, queue_summary, queue_tail_dt, queue_label_text, rows_to_items,
         schedule_order_conflicts, schedule_repair_plan, slot_timestamp,
@@ -419,6 +420,10 @@ class FanqieGUI:
         self._last_publish_cache: dict[str, dict] = {}  # bookId -> {date, time}
         self._platform_chapters_cache: dict[str, list] = {}  # "bookId:vol" -> [章节列表]
         self._volumes_cache: dict[str, list | None] = {}  # bookId -> list | None(无卷)
+        # 当前目录解析出的本地卷名（按卷发布专用，与上面平台那份无关）。
+        # 由 _reload_chapters 的卷分支填，_on_mode_change / _on_upload 读——
+        # 每切一次模式都重解析一遍卷文件太贵（动辄几 MB）。
+        self._local_volume_names: list[str] = []
         self._matched_edit: list = []  # 修改模式匹配结果
         self._shared = _SharedBrowser()  # 复用的无头浏览器
         self._fetch_gen = 0  # 防抖: 每次切换作品/卷递增
@@ -1809,15 +1814,26 @@ class FanqieGUI:
         #   sched_frame:        schedule, reschedule
         #   _resched_filter_row: all modes
         #   lbl_last_publish:   all modes
+        # 卷模式的分卷框由**本地卷**填充（见 _show_local_volumes），所以它的
+        # 可见条件不能只看平台那份 cmb_volume：单卷作品的平台上只有一卷，
+        # has_vols 是 False，按卷发布就整个没有入口了。
         has_vols = bool(self.cmb_volume["values"])
+        if mode == "volume" and not has_vols:
+            has_vols = bool(self._local_volumes())
         self._row_opts.pack(fill="x", padx=6, pady=(0, 2))
         self._row_opts2.pack(fill="x", padx=6, pady=(0, 2))
         # 无头开关排第二行行首：它所有模式都在，后面才是只在定时发布出现的
         # 「排到 N 天后」，顺序反过来会让这一行看起来像排期参数的一部分。
         self.chk_headless.pack(side="left", padx=6)
         self.lbl_last_publish.pack(fill="x", padx=12, pady=(0, 2))
-        if mode in ("edit", "reschedule") and has_vols:
-            # 勾选"合并所有卷"时隐藏分卷下拉，只保留复选框
+        if mode in ("edit", "reschedule", "volume") and has_vols:
+            # 勾选"合并所有卷"时隐藏分卷下拉，只保留复选框。
+            # volume 模式必须有这一项：新章进的是平台当前选中的卷，没有
+            # 卷选择器就只能全落进默认卷（2026-12 实测事故）。
+            if mode == "volume":
+                # 卷模式的下拉装着本地卷名，切进来时刷新一次，别让平台那份
+                # （或上一个目录的）卷名留在框里。
+                self._show_local_volumes(list(self._local_volume_names))
             self._pack_volume_picker()
             self._volume_frame.pack(fill="x", padx=6, pady=(0, 4))
         if mode in ("schedule", "reschedule"):
@@ -2385,7 +2401,7 @@ class FanqieGUI:
             self._hide_volumes()
 
     def _show_volumes(self, volumes):
-        """填充卷选项，在 edit/reschedule 模式下显示（紧跟勾选行之后）。"""
+        """填充卷选项，在 edit/reschedule/volume 模式下显示（紧跟勾选行之后）。"""
         # DOM 漂移时卷条目可能缺 text，用 .get 容错而非 KeyError
         texts = [v.get("text", "") if isinstance(v, dict) else str(v)
                  for v in volumes]
@@ -2399,8 +2415,34 @@ class FanqieGUI:
                 self.cmb_volume.set(active[0])
             elif texts:
                 self.cmb_volume.set(texts[0])
-        # 仅 edit/reschedule 模式显示，用 after 保证位于 lbl_last_publish 之后
-        if self.mode_var.get() in ("edit", "reschedule"):
+        # edit/reschedule/volume 都要显示：**按卷发布没有卷选择器就做不了**
+        # （新章进的是平台当前选中的卷，2026-12 实测）。用 after 保证位于
+        # lbl_last_publish 之后。
+        if self.mode_var.get() in ("edit", "reschedule", "volume"):
+            self._volume_frame.pack_forget()
+            self._pack_volume_picker()
+            self._volume_frame.pack(
+                fill="x", padx=6, pady=(0, 4), after=self.lbl_last_publish)
+
+    def _show_local_volumes(self, names):
+        """把「选择分卷」换成**本地卷名**（按卷发布专用）。
+
+        与 `_show_volumes`（平台卷名，给修改/修改排期用）分开的理由：
+          · 卷模式下要选的是「这一批发哪一份本地卷文件」，平台卷名只在执行
+            前的核对里用到；两边混用会让下拉显示「第二卷：百道炼长生」而
+            本地文件名是「百道炼长生」，用户不知道该选哪个。
+          · 平台上只有一卷时 `_hide_volumes` 会把下拉清空且不显示——单卷
+            作品的按卷发布就整个没入口了。本地卷列表不受平台影响。
+
+        只有一个本地卷时直接选中它（`resolve_batch_volume` 也认这条：
+        单卷不需要选），省掉一次无意义的点击。
+        """
+        texts = list(names)
+        self.cmb_volume["values"] = texts
+        current = self.volume_var.get()
+        if not (current and current in texts):
+            self.cmb_volume.set(texts[0] if texts else "")
+        if self.mode_var.get() in ("edit", "reschedule", "volume"):
             self._volume_frame.pack_forget()
             self._pack_volume_picker()
             self._volume_frame.pack(
@@ -2421,12 +2463,14 @@ class FanqieGUI:
         self._fetch_gen += 1  # 使正在进行的后台任务过期
 
         mode = self.mode_var.get()
-        if mode in ("edit", "reschedule"):
+        if mode in ("edit", "reschedule", "volume"):
             # 任务运行中此按钮是「停止」——不能禁用，否则批次无法取消
-            # （分卷下拉未被 _set_uploading 禁用，运行中仍可切换）
+            # （分卷下拉未被 _set_uploading 禁用，运行中仍可切换）。
+            # volume 只是刷新预览（要平台章节表的是 edit/reschedule）。
             if not self.uploading:
                 self._set_upload_btn(state="disabled")
-            self._fetch_platform_chapters_for_edit()
+            if mode in ("edit", "reschedule"):
+                self._fetch_platform_chapters_for_edit()
             self._refresh_preview()
 
     def _on_all_volumes_changed(self):
@@ -2445,6 +2489,18 @@ class FanqieGUI:
     def _get_selected_volume(self) -> str:
         """返回当前选中的卷名（无卷或未选择时返回空字符串）。"""
         return self.volume_var.get().strip()
+
+    def _local_volumes(self) -> list:
+        """当前目录解析出的本地卷（按卷发布用），返回 [{"name": ...}]。
+
+        与平台卷列表（`_volumes_cache`）是两件事：这个来自卷文件解析，
+        那个来自章节管理页的下拉。执行前要切的是**本地卷名对到平台的那一卷**，
+        所以这里必须给本地口径的卷名，别拿平台显示名去比。
+
+        用 `_reload_chapters` 存下的名字，不在这里重读文件：卷文件动辄几 MB，
+        而 `_on_mode_change` 每次切模式都会问一次（切进、切出各一次）。
+        """
+        return [{"name": n} for n in self._local_volume_names]
 
     def _chapter_cache_key(self, book_id: str) -> str:
         """章节缓存键: book_id + 当前选中的卷（或 __ALL__ 表示合并所有卷）。"""
@@ -3289,6 +3345,9 @@ class FanqieGUI:
         """从磁盘重新扫描并解析章节文件。仅在目录变更/用户点刷新时调用。"""
         self._all_files = []
         self._all_parsed = []
+        # 卷名随目录走：换了文件夹（或切出卷模式后文件被当成单章解析）时
+        # 必须清空，否则「选择分卷」里会留着上一个目录的卷名。
+        self._local_volume_names = []
         dir_path = self.dir_var.get()
         if not dir_path:
             self._clear_scan_result()
@@ -3337,6 +3396,12 @@ class FanqieGUI:
             logger.info(f"按卷解析：{len(volumes)} 卷 {len(flat_parsed)} 章")
             for ln in lines:
                 logger.info(ln)
+            # 卷模式的「选择分卷」必须来自**本地卷文件**，不能沿用平台那份：
+            # 平台上只有一卷时 detect_volumes 的 hasVolumes=false，下拉根本
+            # 不显示，而"这一批发哪一卷"照样得选（多卷时）。平台的卷列表
+            # 留给执行前的核对（prepare_target_volume 会自己读）。
+            self._local_volume_names = [v["name"] for v in volumes]
+            self._show_local_volumes(self._local_volume_names)
             self._apply_date_filter()
             return
 
@@ -4245,6 +4310,42 @@ class FanqieGUI:
                          "放宽「按章节号筛选」或「按修改日期筛选」后再试。")
             return
 
+        # 按卷发布：这一批发哪一卷。**必须选**——新章进的是平台当前选中的卷，
+        # 不指定就会全落进默认卷，而卷归属发完改不回来（2026-12 实测事故）。
+        #
+        # 选了之后还必须**只留这一卷的章**：_reload_chapters 把所有卷的章
+        # 平铺在 self.files/parsed 里（同一卷的章共享同一个文件路径），预览
+        # 是「N 卷 M 章」。不筛的话这一批会把别的卷的章一起建进选中的卷——
+        # 而卷归属改不回来。CLI（--volume）与 Web 的执行路径都是按卷筛过的，
+        # GUI 这里也必须筛同一刀，否则同一个卷名在三个入口发出去的是三批
+        # 不同的章。
+        #
+        # 必须排在**算排期之前**：排期是按 len(parsed) 算的，筛晚了一步，
+        # 预览里排到第 300 章、实际只发第 1–100 章，日期全错。
+        target_volume = ""
+        if mode == "volume":
+            # 先看下拉里选了什么；没选时交给 resolve_batch_volume 判定——只有
+            # 一份本地卷就直接用它，多卷才报错。判定规则只在核心里写一份
+            # （CLI 的 --volume、Web 的 targetVolume 走同一份）。
+            local_vols = self._local_volumes()
+            target_volume, why = resolve_batch_volume(
+                local_vols, self._get_selected_volume())
+            if why:
+                self._notify("warning", "未选择分卷",
+                             why + "\n不指定的话，所有章都会落进平台当前的默认卷。")
+                return
+            keep = [i for i, f in enumerate(files)
+                    if volume_name_from_path(Path(f)) == target_volume]
+            if not keep:
+                self._notify(
+                    "warning", "这一卷在本地没有章",
+                    f"当前目录里没有属于卷「{target_volume}」的章。\n"
+                    "检查「选择分卷」与本地卷文件名是否对得上。")
+                return
+            parsed = [parsed[i] for i in keep]
+            files = [files[i] for i in keep]
+            total_before_filter = len(parsed)
+
         # 定时发布参数
         schedule = None
         if mode == "schedule":
@@ -4271,13 +4372,13 @@ class FanqieGUI:
                 schedule = compute_schedule(
                     len(parsed), date_str, time_str, per_day)
                 # 排期后「读者的阅读顺序 = 目录顺序」还成不成立？
-                # 新章只能追加到全书末尾 —— 排在已有章前面，读者会先看到它
-                # （2026-10-10 那次续排就是这么把 5 章排到别人前面的）。
+                # 新章只能追加到（这一卷的）末尾 —— 排在已有章前面，读者会
+                # 先看到它（2026-10-10 那次续排就是这么把 5 章排到别人前面的）。
                 _tail = self._queue_tail_datetime(book_id)
                 _conf = schedule_order_conflicts(
                     new_slots=schedule, tail_dt=_tail)
                 if _conf:
-                    _msg = ("新章只能追加到全书末尾，排在已排好的章前面会让读者"
+                    _msg = ("新章只能追加到所在卷的末尾，排在已排好的章前面会让读者"
                             "先看到它。\n")
                     if _tail:
                         _safe = (_tail + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -4292,6 +4393,8 @@ class FanqieGUI:
         count_str = (f"{count}/{total_before_filter} 章（已筛选）"
                      if filter_active else f"{count} 章")
         msg = f"即将上传 {count_str} 到「{book_name}」\n模式: {MODE_LABELS[mode]}"
+        if target_volume:
+            msg += f"\n分卷: {target_volume}"
         if schedule:
             msg += f"\n排期: {schedule[0][0]} ~ {schedule[-1][0]}"
         if not self._ask_yes_no("确认上传", msg):
@@ -4333,7 +4436,8 @@ class FanqieGUI:
                         cancel_check=lambda: self._cancel_requested,
                         progress_cb=lambda done, tot: self._after(
                             0, self._update_progress, done, tot),
-                        err_tag_fn=lambda i: f"gui_{i}")
+                        err_tag_fn=lambda i: f"gui_{i}",
+                        target_volume=target_volume)
 
                     await save_auth(context)
                     await close_browser_safely(browser)
@@ -4342,7 +4446,7 @@ class FanqieGUI:
                     # playwright stop（with 退出）可能同样阻塞，不能让它
                     # 挡住结果汇报（实测曾让 GUI"卡死"41 分钟）
                     logger.info(f"{'='*40}")
-                    logger.info(f"  上传完成! 成功: {success}  失败: {failed}")
+                    logger.info(f"  {upload_done_message(success, failed)}")
                     log_fail_list(fail_list)
                     logger.info(f"{'='*40}")
 
@@ -4394,13 +4498,13 @@ class FanqieGUI:
                 pass
 
         if success >= 0:
-            word = "未处理" if cancelled else "失败"
+            # 措辞只有一份（upload_done_message）：弹窗、日志、Web 界面共用。
+            # 「没失败就不提失败」这条也在里面——全成功时不再显示「失败 0 章」。
+            done_msg = upload_done_message(success, failed, cancelled=cancelled)
             if auto:
-                logger.info(f"[定时] {'已停止' if cancelled else '操作完成'}："
-                            f"成功 {success} 章，{word} {failed} 章")
+                logger.info(f"[定时] {done_msg}")
                 self.lbl_timer_status.configure(
-                    text=(f"{'⏹ 已停止' if cancelled else '✅ 定时执行完成'}"
-                          f" · 成功 {success} {word} {failed}"),
+                    text=("⏹ " if cancelled else "✅ ") + done_msg,
                     foreground="green")
             else:
                 title = "已停止" if cancelled else {
@@ -4410,8 +4514,7 @@ class FanqieGUI:
                 # 是哪一章、原定几点（改期失败只能照原定时间去平台手改）
                 tail = ("，续跑章节号见运行日志" if cancelled and failed
                         else "，失败章节及原因见运行日志" if failed else "")
-                messagebox.showinfo(
-                    title, f"成功 {success} 章，{word} {failed} 章{tail}")
+                messagebox.showinfo(title, done_msg + tail)
         elif auto:
             # success < 0 表示运行期异常
             self.lbl_timer_status.configure(

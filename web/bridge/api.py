@@ -397,6 +397,7 @@ class Api:
                 "bookEmptyHint": fu.BOOK_EMPTY_HINT,
                 "sectionHelp": fu.SECTION_HELP,
                 "auditCleanLine": fu.AUDIT_CLEAN_LINE,
+                "failHintPrefix": fu.FAIL_HINT_PREFIX,
             },
             "modeSpec": [[k, list(v)] for k, v in fu.MODE_SPEC.items()],
             "modeLabels": fu.MODE_LABELS,
@@ -621,7 +622,13 @@ class Api:
             progress_cb=lambda done, tot: self.bus.push(
                 "progress", scope="batch", done=done, total=tot),
             cancel_check=self._cancel.is_set)
-        return _jsonable(res)
+        out = _jsonable(res)
+        # run=True 时补一条 result：前端「任务结束」去重逻辑靠它复位 running 和
+        # 进度、并在有失败时给出补传章号。没有这条的话，改写失败后界面一直
+        # 显示进行中（cancel_run 还能点，后端却说没有任务）。
+        if run:
+            self.bus.push("result", jobId=None, **out)
+        return out
 
     def volume_sync(self, directory: str, book_id: str, verify_content: bool = False):
         """卷文件 ↔ 平台章节的差异预览。**只读**，不改平台、不改台账。
@@ -1159,6 +1166,10 @@ class Api:
             exc = fut.exception()
         except Exception:
             exc = None
+        # 走到了这里说明协程本身抛了（`_run_impl` 已经兜住普通异常并推了
+        # result，所以这里只剩「result 那条路都没走完」的意外）。此时没有
+        # result 可弹，必须补一条 error，否则任务会静默消失。
+        # 判据是「没有异常才不推」——不能无条件推，否则正常跑完也会多弹一条。
         if exc:
             self.bus.push("error", message=f"任务异常结束: {exc}")
 
@@ -1186,7 +1197,10 @@ class Api:
                 result = await self._run_creation(params)
         except Exception as e:
             fu.logger.exception("任务异常")
-            self.bus.push("error", message=str(e))
+            # **只推 result，不再同时推一条 error**：两者带的是同一句原因，
+            # 前端各弹一次就成了「一个 toast + 一个模态框」，用户得关两次、
+            # 还以为出了两件事。result 的弹窗更完整（带「未能开始上传」和
+            # 失败清单），留它就够。异常细节在日志里。
             result = {"ok": False, "error": str(e)}
         self.bus.push("result", jobId=job_id, **result)
         return result
@@ -1224,14 +1238,17 @@ class Api:
             # 与 scan_chapters 的卷模式同一条路：每个文件拆成一整卷的多章，
             # 保持 files/parsed 对齐（同一卷的章共享同一个路径）。
             vols, _probs = fu.parse_volume_files(files)
-            target = str(opts.get("targetVolume") or "")
-            if target:
-                # **只发选中的那一卷**。新建章进的是平台当前选中的卷，
-                # 混着发别的卷的章会把它们一起塞进那个卷——卷归属发完就改不回来。
-                vols = [v for v in vols if v["name"] == target]
-                if not vols:
-                    return None, (f"本地卷文件里没有叫「{target}」的卷。"
-                                  f"可用：{'、'.join(x['name'] for x in fu.parse_volume_files(files)[0])}")
+            # 用核心里那份判定：只有一卷时自动取它，多卷没指定才报错。
+            # 在这里各写一份「有 target 就筛」会让单卷作品在没有 targetVolume
+            # 时把全部卷发出去——而单卷本来就该自动选。
+            names = "、".join(v["name"] for v in vols)
+            target, why = fu.resolve_batch_volume(
+                vols, str(opts.get("targetVolume") or ""))
+            if why:
+                return None, why + (f"\n  可用：{names}" if names else "")
+            # **只发选中的那一卷**。新建章进的是平台当前选中的卷，
+            # 混着发别的卷的章会把它们一起塞进那个卷——卷归属发完就改不回来。
+            vols = [v for v in vols if v["name"] == target]
             flat_files, flat_parsed = [], []
             for v in vols:
                 for item in v["items"]:
@@ -1262,9 +1279,9 @@ class Api:
         """上传前的卷名核对。返回 None = 可以继续；返回 dict = 必须中止的结论。
 
         为什么必须在上传路径里做（而不只是那个只读的核对按钮）：
-        平台新建章**只能追加到全书末尾**。本地若按「第一卷 / 第二卷 / 第三卷」
-        拆成三批依次发，而平台三卷都还空着，那么三批都会落进同一处——
-        2026-12 用户实测：三卷全进了第一卷。
+        新章进的是**平台当前选中的卷**，而不是文件里写的那个卷。本地若按
+        「第一卷 / 第二卷 / 第三卷」拆成三批依次发，而卷选择没跟着换，三批
+        就会落进同一处——2026-12 用户实测：三卷全进了第一卷。
 
         工具没有建卷能力，唯一负责任的做法是**缺卷就停**，并把平台现有的
         卷名和本地卷名列出来，让用户先去网页端把卷建好。
@@ -1277,6 +1294,18 @@ class Api:
             return {"ok": False, "error": f"读取卷文件失败：{e}"}
         if not volumes:
             return None      # 没解析出卷，交给后面的常规校验去报错
+
+        # 这次只发**一卷**（_parse_for_run 按 targetVolume 过滤），所以只核对
+        # 这一卷在不在平台上。要求所有本地卷都建好会把「先发第一卷、后两卷
+        # 还没建」这种正常排期误拦下来——而发布本来就是一卷一卷来的。
+        # 只有一卷时自动取那一卷；多卷没选则在这里就停（与 _parse_for_run
+        # 同一份判定）。两边都判不算重复：_run_creation 先跑 _parse_for_run，
+        # 正常情况下这句永远不会命中，它是换人重排调用顺序时的兜底。
+        target, why = fu.resolve_batch_volume(
+            volumes, str(params.get("targetVolume") or ""))
+        if why:
+            return {"ok": False, "error": why}
+        volumes = [v for v in volumes if v["name"] == target]
 
         items, _sig, vols = await self._fetch_platform_items(book_id)
         if items is None:
@@ -1323,9 +1352,8 @@ class Api:
                     f"平台现有卷（{len(plat_detail.splitlines())} 个）：\n"
                     f"{plat_detail}\n\n"
                     f"本地卷名（已去掉「第N卷」前缀）：{'、'.join(local_names)}\n\n"
-                    f"新建章节只能追加到全书末尾，不能指定卷。"
-                    f"若就这样发，这些卷的章会全部落进别的卷"
-                    f"（用户实测过三卷全进第一卷）。\n"
+                    f"新章只能进平台上已经存在的卷。若就这样发，这些章会全部"
+                    f"落进平台当前的默认卷（用户实测过三卷全进第一卷）。\n"
                     f"请先在网页端把上面缺的卷建好，再重新上传。"),
                 "missingVolumes": missing,
                 "platformVolumes": plat_names,
@@ -1338,7 +1366,8 @@ class Api:
                 "ok": False,
                 "error": (
                     f"本地有 {len(local_names)} 卷，平台上只有 {len(plat_names)} 卷。"
-                    f"继续发会让多出来的卷落进末尾。请先在网页端补齐卷。"),
+                    f"继续发会把这些章送进平台当前的默认卷。"
+                    f"请先在网页端补齐卷。"),
                 "platformVolumes": plat_names,
             }
         return None
@@ -1434,13 +1463,18 @@ class Api:
                 setup_failed = (
                     success == 0 and bool(fail_list)
                     and fail_list[0][0] == "卷切换失败")
+                # 摘要用核心那份「上传完成」措辞（没失败就不提失败），
+                # 前端直接显示它，不再在 TS 里另写一句。
+                summary = (fu.upload_done_message(success, failed)
+                           if not setup_failed else fu.batch_summary_line(
+                               success, failed))
                 return {
                     "ok": not setup_failed,
                     "error": fail_list[0][1] if setup_failed else None,
                     "success": success,
                     "failed": failed,
                     "total": total,
-                    "summary": fu.batch_summary_line(success, failed),
+                    "summary": summary,
                     "failList": _jsonable(fail_list),
                     "failHint": fu.compress_chapter_nums(
                         [int(n) for n, _ in _numbered(fail_list)]) or "",

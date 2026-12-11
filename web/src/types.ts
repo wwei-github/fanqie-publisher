@@ -21,6 +21,7 @@ export interface Vocab {
   bookEmptyHint: string;
   sectionHelp: Record<string, string>;
   auditCleanLine: string;
+  failHintPrefix: string;
 }
 
 export interface AppConfig {

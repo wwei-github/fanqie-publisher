@@ -1467,6 +1467,42 @@ def parse_volume_files(files: list) -> tuple:
     return volumes, problems
 
 
+VOLUME_PICK_REQUIRED = "按卷发布要先选这一批发哪一卷。"
+
+
+def resolve_batch_volume(volumes: list, want: str) -> tuple:
+    """决定这一批发哪一卷。返回 (卷名, 错误说明)，成功时错误为空。
+
+    **只有本地卷多于一个时才要求明确指定**（2026-12 用户实测后的约定）：
+
+      · 本地只有一卷 → 直接用那一卷。单卷不存在「别的卷的章混进来」的风险，
+        强制它填 --volume / 选下拉只是让人多打一个字，还会把单卷作品的
+        按卷发布整个堵死（GUI 的分卷下拉来自**平台**，平台只有一卷时
+        detect_volumes 的 hasVolumes=false，下拉根本不显示）。
+      · 本地多卷且没指定 → 停。凭空挑一个等于把其它卷的章一起建进这一卷，
+        而卷归属发完就改不回来。这正是「三卷全进第一卷」那次事故的形状。
+
+    三个入口共用这一份：CLI 的 --volume、Web 的 targetVolume、GUI 的
+    「选择分卷」（GUI 那份由本地卷填充，见 _show_local_volumes）。
+    """
+    want = (want or "").strip()
+    names = [v["name"] for v in (volumes or [])]
+    if not names:
+        return "", ("没有解析出任何章节。卷文件里的章标题应形如 "
+                    "`# 第101章 标题`。")
+    if not want:
+        if len(names) == 1:
+            return names[0], ""
+        return "", (VOLUME_PICK_REQUIRED + "\n"
+                    f"  本地可用的卷：{'、'.join(names)}\n"
+                    "  不选的话，所有卷的章会平铺成一批，全部落进平台当前的"
+                    "默认卷（新章进的是当前选中的卷，不是书尾）。")
+    if want not in names:
+        return "", (f"本地卷文件里没有叫「{want}」的卷。"
+                    f"可选：{'、'.join(names)}")
+    return want, ""
+
+
 def parse_md_files(files: list) -> tuple:
     """解析多个 MD 文件，跳过无法读取的，返回对齐的 (files, parsed)。
 
@@ -3315,10 +3351,11 @@ SECTION_HELP = {
                   "文件就是一章，按文件名顺序排列（chapter-1 在 chapter-10 之前）。"
                   "「自动处理重名」给本地重名的标题追加章号后缀（番茄不允许同名章节）；"
                   "「按修改日期筛选」只挑近期改过的章节。",
-    "操作模式": "五种操作，按需选一：\n"
+    "操作模式": "按需选一：\n"
                 "· 定时发布：排好日期时间，到点自动发布\n"
                 "· 立即发布：上传后马上发布\n"
                 "· 存草稿：只上传存草稿，稍后自己手动发\n"
+                "· 按卷发布：一个文件是一整卷，挑一卷拆成多章发出\n"
                 "· 修改内容：用本地文件替换平台上已有章节的正文\n"
                 "· 修改排期：只改已有章节的发布时间，不动正文\n"
                 "所有模式都能「按章节号筛选」，只操作指定范围（如 1,3,5-10）的章节。\n"
@@ -4254,6 +4291,31 @@ def batch_summary_line(success, failed, skipped=None):
     """
     skip_str = f"  跳过: {skipped}" if skipped else ""
     return f"  修改完成! 成功: {success}  失败: {failed}{skip_str}"
+
+
+FAIL_HINT_PREFIX = "可在「按章节号筛选」里粘贴："
+
+
+def upload_done_message(success, failed, *, cancelled=False):
+    """「上传完成 / 已停止」那句账 —— GUI 弹窗、命令行日志、Web 界面共用这一份。
+
+    过去三个入口各写一句：GUI 弹「成功 N 章，失败 M 章」、CLI 打两行
+    「上传完成!」+「成功: N 失败: M」、Web 回一句 `完成：成功 N，失败 M`。
+    用户对照两边日志时看到三种写法，而这恰好是他判断「这批到底成没成」的
+    唯一一行，措辞漂移等于给出三份不同的账。
+
+    **没失败就不提失败**（AGENTS.md「报告里不摆零值」）：全成功时只说「成功 N 章」。
+    失败 0 却写「失败 0 章」，读的人还得自己判断 0 是不是好消息。
+
+    cancelled=True：用户自己按的停止键。剩余章在执行器里按「未处理」记进
+    失败清单（口径与其余中止路径一致，补传章号才生成得出来），但对着用户
+    不能叫「失败 M 章」——那是他主动停的。
+    """
+    word = "未处理" if cancelled else "失败"
+    head = "已停止" if cancelled else "上传完成"
+    if failed:
+        return f"{head}：成功 {success} 章，{word} {failed} 章"
+    return f"{head}：成功 {success} 章"
 
 
 def schedule_order_warning(inverted, clash):
@@ -5739,6 +5801,42 @@ async def _dialog_open(page) -> bool:
         return False
 
 
+async def close_volume_dialog(page) -> bool:
+    """把「分卷」弹窗关掉（幂等：本来就没开就立即返回 True）。
+
+    为什么需要兜底关闭：这个弹窗在**批前**要开一次枚举卷名、切卷时再开一次，
+    之后**每章**重进新建页又要开一次（新建页不继承卷选择）。默认 headless=False
+    （DEFAULT_CONFIG），所以这些开合用户全程看得见；一旦某次「确定」没点中，
+    弹窗就留在了页面上，而下一章的 goto 只是 SPA 内跳转，未必把它带走。
+
+    两条关法都试：先点弹窗自带的「取消」坐标（真实鼠标事件，与选择同一套），
+    再退回按 Esc —— Arco 弹窗默认 escToExit，真实按键事件同样受信任。
+    都不生效就如实返回 False，由调用方决定要不要中止（不能假装关掉了）。
+    """
+    if not await _dialog_open(page):
+        return True
+    try:
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+        close = (q or {}).get("closeBtn")
+        if close:
+            await page.mouse.click(close["x"], close["y"])
+            await page.wait_for_timeout(400)
+            if not await _dialog_open(page):
+                logger.info("  已关闭分卷弹窗")
+                return True
+    except Exception as e:
+        logger.debug(f"  点「取消」关分卷弹窗失败: {e}")
+    try:
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(400)
+        if not await _dialog_open(page):
+            logger.info("  已用 Esc 关闭分卷弹窗")
+            return True
+    except Exception as e:
+        logger.debug(f"  Esc 关分卷弹窗失败: {e}")
+    return False
+
+
 async def open_volume_dialog(page) -> tuple[bool, str]:
     """点左上角那颗分卷按钮，打开「分卷」弹窗。返回 (ok, 说明)。
 
@@ -5804,6 +5902,11 @@ async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
 
     切换后回读左上角按钮文案确认。读不到时**不当作成功**：那会让整卷静默
     落进默认卷，而卷归属发完就改不回来。
+
+    这里是**平台显示原文**版的薄封装：点击链路（点行 → 选中反馈 → 确定 →
+    回读确认 → 失败也收弹窗）只有一份，在 `_click_volume_row_and_confirm`。
+    过去这一段在本函数里抄了一遍、`prepare_target_volume` 那条路又抄一遍，
+    连「点完之后关没关」的判断都只在其中一份里，两份迟早漂。
     """
     # 已在目标卷就不用折腾弹窗（每次重进页面会重置，所以这里通常不会命中）
     cur = await editor_current_volume(page)
@@ -5822,50 +5925,23 @@ async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
     try:
         q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
     except Exception as e:
+        await close_volume_dialog(page)
         return False, f"读取分卷弹窗结构失败：{e}"
     if not q.get("open"):
         return False, "分卷弹窗没有保持打开状态。"
 
-    rows = q.get("rows") or []
-    target = next((r for r in rows if r["text"] == display_name), None)
-    if target is None:
-        names = [r["text"] for r in rows]
-        return False, (f"弹窗里没有「{display_name}」。"
-                       f"现有：{'、'.join(names) if names else '（读不到）'}")
-
-    # 1) 点目标卷那一行
-    await page.mouse.click(target["x"], target["y"])
-    await page.wait_for_timeout(450)
-
-    # 2) 确认真的选中了（截图里的反馈：整行出现操作图标 + 文字变橙）
-    q2 = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
-    row2 = next((r for r in (q2.get("rows") or [])
-                 if r["text"] == display_name), None)
-    if row2 is not None:
-        picked = row2.get("hasActions") or (row2.get("color") != target.get("color"))
-        logger.info(f"  选中「{display_name}」"
-                    + ("（已高亮）" if picked else "（未观察到高亮，仍继续）"))
-
-    # 3) 点「确定」
-    okBtn = (q2 or q).get("okBtn")
-    if not okBtn:
-        return False, "分卷弹窗里找不到「确定」按钮。"
-    await page.mouse.click(okBtn["x"], okBtn["y"])
-    await page.wait_for_timeout(900)
-
-    # 4) 回读页面上的当前卷
-    now = await editor_current_volume(page)
-    if not now:
-        return False, ("切换后读不到当前卷名，无法确认已切到"
-                       f"「{display_name}」。请检查页面是否正常加载。")
-    if display_name not in now:
-        return False, f"切换后页面显示「{now}」，不是目标「{display_name}」。"
-    logger.info(f"  已在新建页切到卷「{display_name}」")
-    return True, ""
+    ok2, why2, _ = await _click_volume_row_and_confirm(
+        page, q, display_name, display_name)
+    return ok2, why2
 
 
 async def volume_options_on_editor(page) -> list[str]:
-    """打开分卷弹窗读一遍可选卷名，然后关掉。读不到返回空列表。"""
+    """打开分卷弹窗读一遍可选卷名，然后关掉。读不到返回空列表。
+
+    只给 `probe-editor` 这类**只读探测**用；真正的切卷走
+    `switch_volume_on_editor_to`（它一次弹窗就把读名字、点行、确定做完，
+    不必开两遍）。
+    """
     ok, _why = await open_volume_dialog(page)
     if not ok:
         return []
@@ -5874,14 +5950,7 @@ async def volume_options_on_editor(page) -> list[str]:
     except Exception:
         q = {}
     names = [str(r["text"]) for r in (q.get("rows") or [])]
-    # 关掉弹窗，别把页面留在打开状态（后面的步骤还要用同一页）
-    close = q.get("closeBtn")
-    if close:
-        try:
-            await page.mouse.click(close["x"], close["y"])
-            await page.wait_for_timeout(300)
-        except Exception:
-            pass
+    await close_volume_dialog(page)     # 关不掉就在这里兜底 Esc，见该函数说明
     return names
 
 
@@ -5913,6 +5982,93 @@ async def resolve_platform_volume_name(page, book_id: str,
     return display, ""
 
 
+async def switch_volume_on_editor_to(page, want: str) -> tuple[bool, str, str]:
+    """在新建页切到**规范名** want，弹窗只开一次。返回 (ok, 说明, 平台显示名)。
+
+    与 `prepare_target_volume` 的「枚举 + 切换」两条路等价，但只做一次弹窗交互：
+    打开 → 读全部卷名 → 用同一个 `resolve_volume_display_name` 把规范名对回
+    平台原文 → 就地点击 → 确定。过去是「开一次枚举、关掉、再开一次切换」，
+    一次批前要闪两下弹窗，而这只是因为解析和点击本来写在不同函数里。
+
+    读不到任何卷名时返回 ok=False（由调用方决定要不要退回管理页那条路）——
+    解析不出显示名就贸然点击等于赌平台文案，而赌错的代价是整卷落进别的卷。
+    """
+    ok, why = await open_volume_dialog(page)
+    if not ok:
+        return False, why, ""
+    try:
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+    except Exception as e:
+        await close_volume_dialog(page)
+        return False, f"读取分卷弹窗结构失败：{e}", ""
+    rows = (q or {}).get("rows") or []
+    if not (q or {}).get("open") or not rows:
+        await close_volume_dialog(page)
+        return False, "分卷弹窗打不开或读不到任何卷名。", ""
+
+    names = [r["text"] for r in rows]
+    display = resolve_volume_display_name([{"text": n} for n in names], want)
+    if display is None:
+        await close_volume_dialog(page)
+        return False, (f"平台的分卷列表里没有「{want}」。"
+                       f"可选：{'、'.join(names)}"), ""
+    return await _click_volume_row_and_confirm(page, q, display, want)
+
+
+async def _click_volume_row_and_confirm(page, q: dict, display: str,
+                                        want: str) -> tuple[bool, str, str]:
+    """弹窗已打开、结构已读：点 display 那一行 → 确定 → 回读确认。
+
+    切卷成功的唯一判据是**页面左上角回读到目标卷名**。读不到/对不上都返回
+    失败，且一定先关掉弹窗（见 `close_volume_dialog` 的说明）。
+    """
+    target = next((r for r in (q.get("rows") or []) if r["text"] == display), None)
+    if target is None:
+        await close_volume_dialog(page)
+        names = [r["text"] for r in (q.get("rows") or [])]
+        return False, (f"弹窗里没有「{display}」。"
+                       f"现有：{'、'.join(names) if names else '（读不到）'}"), ""
+
+    # 1) 点目标卷那一行（真实鼠标事件）
+    await page.mouse.click(target["x"], target["y"])
+    await page.wait_for_timeout(450)
+
+    # 2) 确认真的选中了（截图里的反馈：整行出现操作图标 + 文字变橙）
+    q2 = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+    row2 = next((r for r in (q2.get("rows") or [])
+                 if r["text"] == display), None)
+    if row2 is not None:
+        picked = row2.get("hasActions") or (row2.get("color") != target.get("color"))
+        logger.info(f"  选中「{display}」"
+                    + ("（已高亮）" if picked else "（未观察到高亮，仍继续）"))
+
+    # 3) 点「确定」
+    okBtn = (q2 or q).get("okBtn")
+    if not okBtn:
+        await close_volume_dialog(page)
+        return False, "分卷弹窗里找不到「确定」按钮。", ""
+    await page.mouse.click(okBtn["x"], okBtn["y"])
+    await page.wait_for_timeout(900)
+
+    # 4) 回读页面上的当前卷
+    now = await editor_current_volume(page)
+    if await _dialog_open(page):
+        # 「确定」点了却没关：真实鼠标事件没落到按钮上。收掉再报错，
+        # 否则遮罩会挡住本章的填字与「下一步」。
+        await close_volume_dialog(page)
+        if not now:
+            return False, ("切换后读不到当前卷名，无法确认已切到"
+                           f"「{want}」。请检查页面是否正常加载。"), ""
+        return False, f"分卷弹窗点了「确定」之后仍关不掉（页面显示「{now}」）。", ""
+    if not now:
+        return False, ("切换后读不到当前卷名，无法确认已切到"
+                       f"「{want}」。请检查页面是否正常加载。"), ""
+    if display not in now:
+        return False, f"切换后页面显示「{now}」，不是目标「{display}」。", ""
+    logger.info(f"  已在新建页切到卷「{display}」")
+    return True, "", display
+
+
 async def prepare_target_volume(page, book_id: str, volume_name: str,
                                 volume_id: str = "") -> tuple[bool, str, str]:
     """在建章之前把**新建章节页**的分卷切到目标卷。
@@ -5936,29 +6092,21 @@ async def prepare_target_volume(page, book_id: str, volume_name: str,
     if not volume_name:
         return True, "", ""      # 单卷书或没指定卷：沿用平台当前卷
 
-    # 打开分卷弹窗读一次可选项，把「规范化卷名」对回平台显示原文。
-    # 弹窗是唯一可靠的枚举来源（左上角按钮只显示当前卷）。
-    opts = await volume_options_on_editor(page)
-    if opts:
-        display = resolve_volume_display_name(
-            [{"text": o} for o in opts], volume_name)
-        if display is None:
-            return False, (f"平台的分卷列表里没有「{volume_name}」。"
-                           f"可选：{'、'.join(opts)}"), ""
-    else:
-        # 读不到弹窗选项：退回章节管理页解析显示名（只取名字，不切管理页），
-        # 解析完再回新建页切。
-        display, why = await resolve_platform_volume_name(
-            page, book_id, volume_name)
-        if display is None:
-            return False, why, ""
-        return await _return_to_editor_and_switch(
-            page, book_id, display, volume_name)
+    # 弹窗只开一次：读选项 + 对名字 + 点行 + 确定都在同一次交互里完成。
+    # 过去是「开一次枚举、关掉、再开一次切换」，批前要闪两下弹窗。
+    ok, why, display = await switch_volume_on_editor_to(page, volume_name)
+    if ok:
+        return True, "", display
 
-    ok, why = await switch_volume_on_editor(page, display)
-    if not ok:
+    # 弹窗读不到选项（不是「没有这个卷」）时，退回章节管理页解析显示名。
+    # 这两种失败必须分开：`switch_volume_on_editor_to` 的「列表里没有此卷」
+    # 是确定的否定结论，再去管理页复核只会把用户绕晕。
+    if "分卷列表里没有" in why or "弹窗里没有" in why:
         return False, why, ""
-    return True, "", display
+    display, why2 = await resolve_platform_volume_name(page, book_id, volume_name)
+    if display is None:
+        return False, why2 or why, ""
+    return await _return_to_editor_and_switch(page, book_id, display, volume_name)
 
 
 async def _return_to_editor_and_switch(page, book_id, display, want):
@@ -5969,8 +6117,7 @@ async def _return_to_editor_and_switch(page, book_id, display, want):
         await wait_for_editor_ready(page)
     except Exception as e:
         return False, f"回到新建章节页失败：{e}", ""
-    # 切换与回读确认都在 switch_volume_on_editor 里做，不重复实现。
-    ok, why = await switch_volume_on_editor(page, display)
+    ok, why, _ = await switch_volume_on_editor_to(page, want)
     if not ok:
         return False, why, ""
     return True, "", display
@@ -6110,14 +6257,31 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             if step == "enter":
                 ok0, why0 = await _to_editor()
             elif step == "switch":
-                ok0, why0, target_display = await prepare_target_volume(
+                ok0, why0, _td = await prepare_target_volume(
                     page, book_id, target_volume)
                 if not ok0:
                     why0 = f"无法切到目标卷「{target_volume}」：{why0}"
+                else:
+                    # prepare_target_volume 只有在**退回管理页解析卷名**那条兜底
+                    # 路上才会把页面带走；正常路径页面一直停在编辑器、卷也已经
+                    # 切好。用「页面是否还在编辑器」判定，别无条件 goto：
+                    # 无条件 goto 会把刚切好的卷重置回默认卷（2026-12 实测），
+                    # 于是批前白切一遍、第 1 章再切一遍。
+                    on_editor = "chapter-manage" not in (page.url or "")
+                    if on_editor:
+                        target_display = _td
             else:
-                # prepare_target_volume 可能经管理页解析过卷名，页面被带走；
-                # 统一回到新建页，后面第 0 章就不用再 goto 一次。
-                ok0, why0 = await _to_editor()
+                # 只有「页面被带走」时才需要回到新建页。
+                if target_display:
+                    ok0, why0 = True, ""      # 上一步已确认停在编辑器和目标卷上
+                else:
+                    ok0, why0 = await _to_editor()
+                    if ok0:
+                        # 兜底路径回来后还得再切一次（goto 会重置卷）
+                        ok0, why0, target_display = await prepare_target_volume(
+                            page, book_id, target_volume)
+                        if not ok0:
+                            why0 = f"无法切到目标卷「{target_volume}」：{why0}"
             if not ok0:
                 return _abort_volume(why0)
 
@@ -6618,6 +6782,19 @@ def load_local_chapters(directory, args):
             logger.error("没有解析出任何章节。卷文件里的章标题应形如 "
                          "`# 第101章 标题`。")
             return None
+
+        # **多卷时必须指明这一批发哪一卷**：平台的新建章进的是「当前选中的
+        # 卷」，不是书尾（2026-12 用户实测推翻旧认知）。不指定就把所有卷的
+        # 章平铺成一批，全落进平台默认卷——而卷归属发完改不回来。
+        # 单卷不要求指定（见 resolve_batch_volume 的说明），否则单卷作品
+        # 的按卷发布会被整个堵死。
+        want, why = resolve_batch_volume(
+            volumes, getattr(args, "volume", None))
+        if why:
+            logger.error(why)
+            return None
+        volumes = [v for v in volumes if v["name"] == want]
+
         flat_files, flat_parsed = [], []
         for v in volumes:
             nums = [int(n) for n, _t, _c in v["items"] if str(n).isdigit()]
@@ -6626,7 +6803,7 @@ def load_local_chapters(directory, args):
             for item in v["items"]:
                 flat_files.append(Path(v["path"]))
                 flat_parsed.append(item)
-        logger.info(f"合计 {len(volumes)} 卷 {len(flat_parsed)} 章")
+        logger.info(f"本批：{len(volumes)} 卷 {len(flat_parsed)} 章")
         return cfg, headless, delay, flat_files, flat_parsed
 
     # 跳过扫描后变得无法读取的文件，保持 files/parsed 对齐
@@ -6836,19 +7013,21 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         is_draft = not publish and not schedule
         # 批次循环与收尾对账都在共用执行器里（CLI/GUI 同一份实现）；
         # 这里只保留 CLI 特有的 err_tag（失败截图按文件名命名）。
+        # target_volume：按卷发布时必须传下去，否则 execute 器不知道这批
+        # 该进哪一卷（新建章进的是平台当前选中的卷，不先切就全落默认卷）。
         success, failed, fail_list = await run_creation_batch(
             page, parsed, new_chapter_url, book_id=book_id,
             schedule=schedule, is_draft=is_draft, use_ai=use_ai,
             max_retries=max_retries, delay=delay,
-            err_tag_fn=lambda i: f"{i}_{files[i].stem}")
+            err_tag_fn=lambda i: f"{i}_{files[i].stem}",
+            target_volume=(getattr(args, "volume", None) or "").strip())
 
         await save_auth(context)
         await close_browser_safely(browser)
 
         logger.info("")
         logger.info("=" * 40)
-        logger.info("  上传完成!")
-        logger.info(f"  成功: {success}  失败: {failed}")
+        logger.info(f"  {upload_done_message(success, failed)}")
         log_fail_list(fail_list)
         logger.info("=" * 40)
 
@@ -8464,9 +8643,14 @@ def main():
     up.add_argument(
         "--volume-files", action="store_true",
         help="目录里的每个文件是一整卷（文件名=卷名），文件内用 `# 第N章 标题` "
-             "分行。按卷拆成章后发布——卷的顺序决定发布顺序，"
-             "所以卷 1/2/3 都还没上线时依次发即得到正确的卷归属。"
+             "分行。按卷拆成章后发布。多卷时用 --volume 指定这一批发哪一卷："
+             "平台的新建章进的是**当前选中的卷**，不指定就会全部落进默认卷。"
              "同步已上线的卷请用 volume-sync 子命令（只读预览）",
+    )
+    up.add_argument(
+        "--volume", metavar="NAME",
+        help="配合 --volume-files：这一批发哪一卷（本地卷名，"
+             "如「百道炼长生」，不要带「第二卷：」前缀）。只有一卷时可省略",
     )
 
     # remap: 章节重排（按位置重装内容，消掉中段缺口；默认只动未公开段）
