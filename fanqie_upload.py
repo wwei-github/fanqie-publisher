@@ -2903,12 +2903,30 @@ async def detect_volumes(page) -> dict:
 
 
 async def select_volume(page, volume_text: str) -> bool:
-    """在章节管理页选择指定卷，返回是否成功。选择后等待表格刷新。"""
+    """在章节管理页选择指定卷，返回是否成功。选择后等待表格刷新。
+
+    `SELECT_VOLUME_JS` 按**原文精确相等**匹配（点 DOM 必须用原文），所以调用方
+    传进来的名字写法必须和平台一致。传规范名（`百道炼长生`）、或带书名号的
+    头部文本时会落空——这里先按规范名在平台选项里找回原文，再交给 JS。
+
+    `editor_current_volume` 的返回是**页面头部整段**（`《书》 第一卷： 青河夜雨`），
+    直接拿去比会永远不等；这类调用方现在都走 `volume_names_match`，但这条
+    兜底仍值一遍钱：失败一次就是整批中止。
+    """
     try:
-        ok = await page.evaluate(SELECT_VOLUME_JS, volume_text)
+        name = volume_text
+        try:
+            info = await page.evaluate(DETECT_VOLUMES_JS)
+            vols = (info or {}).get("volumes") or []
+            hit = resolve_volume_display_name(vols, volume_text)
+            if hit:
+                name = hit
+        except Exception:
+            pass       # 读不到选项就按传进来的原文试，别把切卷拦死
+        ok = await page.evaluate(SELECT_VOLUME_JS, name)
         if ok:
             await page.wait_for_timeout(1000)
-            logger.info(f"  已切换到: {volume_text}")
+            logger.info(f"  已切换到: {name}")
         else:
             logger.warning(f"  未找到卷: {volume_text}")
         return ok
@@ -5527,6 +5545,61 @@ def record_rest_unprocessed(fail_list, parsed, start, stop, **kw):
         **kw)
 
 
+_VOLUME_ORDINAL_RE = re.compile(r"^\s*第\s*(\d+|[零〇一二两三四五六七八九十百千]+)\s*[卷部册]\s*[:：]?\s*")
+
+
+def volume_parts(name: str) -> tuple:
+    """把卷名拆成 `(序数 | None, 名字)`，用于判断两个写法是不是同一卷。
+
+    2026-12 用户实测踩到的「对不上」（截图里的报错）：
+
+        弹窗行    「第一卷 青河夜雨」      ← 空格分隔
+        页面头部  「第一卷： 青河夜雨」    ← 冒号 + 空格
+        CLI/前端   「青河夜雨」            ← 规范化名，没有「第N卷」前缀
+
+    旧代码拿**整串**去比（`display_name in cur`、`row["text"] == display`），
+    一个空格之差就判成「点了确定仍关不掉 / 页面显示的不是目标卷」——而卷其实
+    已经切好了。同一次实测的头部还带书名（`《书名》 第一卷： 青河夜雨`）。
+
+    拆开之后：
+      · 书名号里的作品名摘掉（那是书名，不是卷名）；
+      · 行尾「（第1—60章）」这类区间注记去掉（两边不一定都带）；
+      · 卷序数 `第二卷` 与 `第2卷` 等价；没有序数（规范名）时记 None；
+      · 名字只去掉空白与冒号——**不删** `、。·|` 这些：两个卷名若只差它们，
+        压成一样会把「切到了别的卷」误判成成功，而这是切卷的最后一道验收。
+    """
+    s = (name or "").strip()
+    if not s:
+        return (None, "")
+    s = re.sub(r"《[^》]*》", " ", s)
+    s = re.sub(r"[（(][^）)]*章[^）)]*[）)]", "", s)
+    ordinal = None
+    m = _VOLUME_ORDINAL_RE.match(s)
+    if m:
+        raw = m.group(1)
+        ordinal = int(raw) if raw.isdigit() else _cn_to_int(raw)
+        s = s[m.end():]
+    s = re.sub(r"[\s:：]+", "", s)
+    return (ordinal, s)
+
+
+def volume_names_match(a: str, b: str) -> bool:
+    """两个卷名写法是不是同一卷（`volume_parts` 的判等封装）。
+
+    序数两边都有时必须一致；**一方没写序数**（CLI/前端传的规范名）时只比名字
+    ——「青河夜雨」应当能对上「第一卷： 青河夜雨」。
+
+    只用于判等，不要拿它去点 DOM/CSS 选择器——那里必须用平台原文。
+    """
+    oa, na = volume_parts(a)
+    ob, nb = volume_parts(b)
+    if not na or not nb or na != nb:
+        return False
+    if oa is not None and ob is not None and oa != ob:
+        return False
+    return True
+
+
 def resolve_volume_display_name(volumes: list, want: str) -> str | None:
     """把「规范化卷名」对回平台上**显示的那个名字**。找不到返回 None。
 
@@ -5564,6 +5637,13 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
     for t in texts:
         if volume_name_from_path(Path(want)) == volume_name_from_path(Path(t)):
             return t
+    # 4) 拆成（序数, 名字）再比：`第二卷： 百道炼长生` 与 `第二卷 百道炼长生`、
+    #    `第2卷：百道炼长生`、带书名号的 `《书》 第二卷： 百道炼长生`、
+    #    不带前缀的 `百道炼长生` 都算同一卷。
+    #    这是 2026-12 用户实测里「弹窗行与页面头部只差一个冒号」那类的通行解。
+    for t in texts:
+        if volume_names_match(want, t):
+            return t
     return None
 
 
@@ -5581,13 +5661,47 @@ def resolve_volume_display_name(volumes: list, want: str) -> str | None:
 # 分卷弹窗的「结构化查询」：只返回元素信息与**屏幕坐标**，不在这里点。
 # 点击一律交给 Playwright 的 page.mouse.click()——JS 里合成的事件不受信任，
 # React/平台交互会忽略（2026-12 实测：弹窗能打开，但选了卷后点确定无效）。
-_VOLUME_DIALOG_QUERY_JS = r"""() => {
+_VOLUME_DIALOG_QUERY_JS = r"""(wantName) => {
+    // 弹窗"开着"的判据必须包含**可见性**，不能只看它在不在 DOM 里。
+    // 平台的弹窗是 Arco Modal：关闭后节点仍挂载（unmountOnExit 默认 false），
+    // 只是外层 wrapper 被设成 display:none。旧版只查 textContent，于是
+    // "确定"点完、弹窗已经关了，它仍然报告开着——2026-12 用户实测的报错
+    // 「分卷弹窗点了「确定」之后仍关不掉（页面显示「第一卷： 青河夜雨」）」
+    // 就是它：卷其实已经切对，却被判成失败、整批中止。
+    const isShown = (el) => {
+        if (!el) return false;
+        // display:none 的祖先会让 getClientRects() 返回空
+        if (el.getClientRects().length === 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+    };
+    // 卷名行的识别：优先认「第N卷」，**其次认调用方给的卷名**——
+    // 2026-12 用户实测：有的分卷行只写「青河夜雨」，不带序数前缀，
+    // 只按「第N卷」找会把整张列表读成空，进而报「分卷弹窗打不开」。
+    const want = (wantName || '').trim();
+    const wantCore = want.replace(/^第\s*[0-9一二三四五六七八九十百]+\s*[卷部册]\s*[:：]?\s*/, '')
+                         .replace(/\s/g, '');
+    const looksLikeVolume = (t) => {
+        if (/第\s*[0-9一二三四五六七八九十百]+\s*[卷部册]/.test(t)) return true;
+        if (!wantCore) return false;
+        const c = t.replace(/\s/g, '');
+        return c === wantCore || c === want.replace(/\s/g, '')
+            || (c.length >= 2 && wantCore.indexOf(c) >= 0);
+    };
     const findDialog = () => {
         const modals = [...document.querySelectorAll(
             '.arco-modal, .byte-modal, [role="dialog"]')];
+        // 先按弹窗特征找；找不到再退到「含本卷/目标卷文字且可见」的那个，
+        // 免得文案里有「新建分卷」以外的字样时整张列表读不到。
         for (const m of modals) {
-            const t = (m.textContent || '').trim();
-            if (t.includes('新建分卷')) return m;
+            if (!isShown(m)) continue;
+            if ((m.textContent || '').includes('新建分卷')) return m;
+        }
+        for (const m of modals) {
+            if (!isShown(m)) continue;
+            const txt = m.textContent || '';
+            if ((want && txt.includes(want)) || (wantCore && txt.includes(wantCore)))
+                return m;
         }
         return null;
     };
@@ -5600,7 +5714,7 @@ _VOLUME_DIALOG_QUERY_JS = r"""() => {
     for (const el of dlg.querySelectorAll('*')) {
         const t = (el.textContent || '').trim();
         if (!t || t.length > 80) continue;
-        if (!/第\s*[0-9一二三四五六七八九十百]+\s*卷/.test(t)) continue;
+        if (!looksLikeVolume(t)) continue;
         // 只要最内层：它的父元素不该也只有这段文本
         if (el.querySelector('*') && el.children.length > 0) continue;
         // 上溯到一个宽度明显大于文字、且在同一行里的容器（整行可点）
@@ -5712,8 +5826,15 @@ async def editor_current_volume(page) -> str:
 #   · 容器里箭头/图标的位置（▾ 常常是独立元素，在文字右侧）
 # 这是"向下还是向上"都不需要回答的做法：坐标落下去，浏览器自己命中最近的可点祖先。
 _VOLUME_DIALOG_STATE_JS = r"""() => {
+    // 同 _VOLUME_DIALOG_QUERY_JS：Arco 弹窗关闭后节点仍在 DOM 里（只是
+    // display:none），"还在不在文档里"不等于"还开着"。必须看可见性，
+    // 否则每章重进新建页时都会把上一章残留的隐藏节点当成弹窗没关。
+    const shown = (el) => el.getClientRects().length > 0
+        && getComputedStyle(el).display !== 'none'
+        && getComputedStyle(el).visibility !== 'hidden';
     const dlg = [...document.querySelectorAll(
         '.arco-modal, .byte-modal, [role="dialog"]')].find(m => {
+            if (!shown(m)) return false;
             const t = (m.textContent || '').trim();
             return t.includes('新建分卷') || t.startsWith('分卷');
         });
@@ -5816,7 +5937,7 @@ async def close_volume_dialog(page) -> bool:
     if not await _dialog_open(page):
         return True
     try:
-        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS, "")
         close = (q or {}).get("closeBtn")
         if close:
             await page.mouse.click(close["x"], close["y"])
@@ -5908,9 +6029,11 @@ async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
     过去这一段在本函数里抄了一遍、`prepare_target_volume` 那条路又抄一遍，
     连「点完之后关没关」的判断都只在其中一份里，两份迟早漂。
     """
-    # 已在目标卷就不用折腾弹窗（每次重进页面会重置，所以这里通常不会命中）
+    # 已在目标卷就不用折腾弹窗（每次重进页面会重置，所以这里通常不会命中）。
+    # 同样用规范名比：头部是「第一卷： 青河夜雨」，传进来的是弹窗原文
+    # 「第一卷 青河夜雨」或规范名「青河夜雨」，整串 `in` 哪个都对不上。
     cur = await editor_current_volume(page)
-    if cur and display_name and display_name in cur:
+    if cur and display_name and volume_names_match(display_name, cur):
         logger.info(f"  新建页已在卷「{display_name}」")
         return True, ""
 
@@ -5923,7 +6046,7 @@ async def switch_volume_on_editor(page, display_name: str) -> tuple[bool, str]:
     # 又是合成事件不受信任。用户还确认了正确交互顺序：
     #   点第二卷那一行 → 该行变灰底、文字变橙（选中反馈）→ 点「确定」才切换。
     try:
-        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS, display_name)
     except Exception as e:
         await close_volume_dialog(page)
         return False, f"读取分卷弹窗结构失败：{e}"
@@ -5946,7 +6069,7 @@ async def volume_options_on_editor(page) -> list[str]:
     if not ok:
         return []
     try:
-        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS, "")
     except Exception:
         q = {}
     names = [str(r["text"]) for r in (q.get("rows") or [])]
@@ -5997,7 +6120,7 @@ async def switch_volume_on_editor_to(page, want: str) -> tuple[bool, str, str]:
     if not ok:
         return False, why, ""
     try:
-        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+        q = await page.evaluate(_VOLUME_DIALOG_QUERY_JS, want)
     except Exception as e:
         await close_volume_dialog(page)
         return False, f"读取分卷弹窗结构失败：{e}", ""
@@ -6022,7 +6145,13 @@ async def _click_volume_row_and_confirm(page, q: dict, display: str,
     切卷成功的唯一判据是**页面左上角回读到目标卷名**。读不到/对不上都返回
     失败，且一定先关掉弹窗（见 `close_volume_dialog` 的说明）。
     """
-    target = next((r for r in (q.get("rows") or []) if r["text"] == display), None)
+    # 找行用宽松判等：调用方给的 display 可能来自别处（章节管理页的卷名、
+    # 页面头部回读值），与弹窗行的写法不一定一字不差（2026-12 实测：
+    # 「第一卷 青河夜雨」vs「第一卷： 青河夜雨」，以及不带前缀的规范名）。
+    target = next((r for r in (q.get("rows") or [])
+                   if r["text"] == display
+                   or volume_names_match(display, r["text"])),
+                  None)
     if target is None:
         await close_volume_dialog(page)
         names = [r["text"] for r in (q.get("rows") or [])]
@@ -6034,9 +6163,10 @@ async def _click_volume_row_and_confirm(page, q: dict, display: str,
     await page.wait_for_timeout(450)
 
     # 2) 确认真的选中了（截图里的反馈：整行出现操作图标 + 文字变橙）
-    q2 = await page.evaluate(_VOLUME_DIALOG_QUERY_JS)
+    q2 = await page.evaluate(_VOLUME_DIALOG_QUERY_JS, display)
     row2 = next((r for r in (q2.get("rows") or [])
-                 if r["text"] == display), None)
+                 if r["text"] == display
+                 or volume_names_match(display, r["text"])), None)
     if row2 is not None:
         picked = row2.get("hasActions") or (row2.get("color") != target.get("color"))
         logger.info(f"  选中「{display}」"
@@ -6063,7 +6193,11 @@ async def _click_volume_row_and_confirm(page, q: dict, display: str,
     if not now:
         return False, ("切换后读不到当前卷名，无法确认已切到"
                        f"「{want}」。请检查页面是否正常加载。"), ""
-    if display not in now:
+    # 判等用宽松比较，不用整串：平台弹窗行是「第一卷 青河夜雨」、页面头部是
+    # 「第一卷： 青河夜雨」——一个空格之差就曾让切好的卷被判成失败
+    # （2026-12 用户实测报错：「点了确定之后仍关不掉（页面显示「第一卷：青河夜雨」）」）。
+    # 头部还可能带书名号、行尾章号区间，以及调用方传的是不带前缀的规范名。
+    if not volume_names_match(display, now):
         return False, f"切换后页面显示「{now}」，不是目标「{display}」。", ""
     logger.info(f"  已在新建页切到卷「{display}」")
     return True, "", display
