@@ -325,6 +325,7 @@ python fanqie_upload.py remap --include-published --range 480-694 --buffer-file 
 - **只有「行首 `# ` 且后面能认出章号」的行才算新的一章**。正文里的 `# 场景二` 这类标记不会把一章切碎。
 - **文件名是卷名**：「第N卷」前缀会被去掉，`第一卷 凡人歌.md` 的卷名是「凡人歌」。
 - **第一个 `# 第N章` 之前的内容**（卷首语、说明）会**并入第一章正文开头**，不会丢，预览里会提示。
+- **标题行只有章号**（`## 第61章`，标题还没起）时，该章就是**没有标题**，平台上只显示章号；预览里会提示补上标题。
 - 没有 `# 第N章` 行的文件整份按一章处理，并明确告警——不会静默产出空结果。
 
 **一次只发一卷**：新建页左上角能选卷，新章进的是**当前选中的那一卷**
@@ -359,6 +360,25 @@ python fanqie_upload.py remap --include-published --range 480-694 --buffer-file 
 所以「今天只写了两章」时，只有那两章会被检查，其余全部跳过。章节列表接口**没有正文字段**，
 所以「标题相同但正文改过」的章默认**不会被发现**——需要在核对时加 `--verify-content`
 （CLI）才会逐章打开编辑页比对，慢很多。
+
+### 按卷更新：把改过的卷写回平台
+
+`volume-sync` 只告诉你差异，`volume-update`（界面上叫「按卷更新」）才真改写：
+
+```bash
+python fanqie_upload.py volume-update ./chapters --book-id <ID> --volume 凡人歌        # 预览
+python fanqie_upload.py volume-update ./chapters --book-id <ID> --volume 凡人歌 --run  # 真改写
+```
+
+- **默认整卷强制更新**：平台上这一卷有的章全部重写一遍（标题 + 正文）。不加 `--only-changed` 就是全量——
+  因为章节接口没有正文字段，「只改了正文、没改标题」靠标题永远判断不出来（2026-12 用户反馈「一直提示
+  没有内容需要更新」）。代价是这些章都要重新过审。
+- **`--only-changed`** 只改写标题真的变了的章。判等时平台侧的括注后缀（`开端（修）`）算同一章；
+  **本地把标题改短也算变了**（平台「开端前传」→ 本地「开端」），不然这类改名永远发不出去。
+- **只改不增**：本地有、平台上没有的章只列出来，不会新增——新增章走「按卷发布」。
+- 默认只预览，`--run` 才写。已发布的章改写后要重新过审，读者可能收到更新，**不可撤销**。
+- 落盘的标题就是本地解析出来的那个，所以**标题行只有章号**的章会把平台标题改成只剩章号（见上一节）。
+- 只记**真改写成功**的章进台账；没成功的下次还会被检查出来，不会因为记了账就漏掉。
 
 ### 放在云盘里
 
@@ -425,6 +445,11 @@ python fanqie_upload.py upload ./chapters --book-id <ID> --volume-files \
 python fanqie_upload.py volume-sync ./chapters --book-id <ID>
 python fanqie_upload.py volume-sync ./chapters --book-id <ID> --verify-content
 #   --verify-content：标题相同也逐章比正文（每章要打开一次编辑页，慢很多）
+
+# 按卷更新：把本地这一卷的改动写回平台（默认整卷强制更新，先预览）
+python fanqie_upload.py volume-update ./chapters --book-id <ID> --volume 凡人歌
+python fanqie_upload.py volume-update ./chapters --book-id <ID> --volume 凡人歌 --run
+#   --only-changed：只改标题真变了的章（省去重新过审的代价）
 
 python fanqie_upload.py audit                 # 缺口体检（只读）
 python fanqie_upload.py audit --daily         # 无人值守体检，发现问题弹窗

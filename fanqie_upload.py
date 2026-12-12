@@ -1429,7 +1429,24 @@ def parse_volume_file(fp: Path) -> tuple:
                 problems.append(
                     f"{fp.name}: 卷首有 {dropped} 行标题（书名/卷名/篇名）"
                     f"未并入正文，只作为结构标记。")
-        title = _strip_chapter_prefix(heading_text) or heading_text
+        # 标题行只有章号（`## 第61章`，作者常这么占位）时，剥完前缀是空的，
+        # 旧写法退回 heading_text ——于是「标题」成了「第61章」本身。按卷更新
+        # 把它写进标题框，平台上就变成「第61章 第61章」（2026-12 实测）。
+        # 这时应该就是**没有标题**，留空让平台只显示章号；填内容时
+        # fill_chapter 对空标题不发写入、也不做回读，正是这个语义。
+        #
+        # 判据用 `_extract_chapter_num` 而不是「剥完是否为空」：
+        # `_strip_chapter_prefix` 剥完为空时会退回原文（它是给单章文件用的，
+        # 那里文件名兜底是合理的），所以「第61章」剥完仍是「第61章」。
+        title = _strip_chapter_prefix(heading_text)
+        if _extract_chapter_num(heading_text) is not None and (
+                title == heading_text.strip()):
+            title = ""
+        if not title:
+            problems.append(
+                f"{fp.name}: 第 {num} 章的标题行只有章号、没有标题文字，"
+                f"该章会以「第{num}章」作标题发布（如需标题请在 "
+                f"`# 第{num}章 标题` 后面补上）。")
         n_int = int(num)
         if n_int in seen:
             problems.append(
@@ -1660,10 +1677,21 @@ def _platform_title_matches(platform_title, local_title: str) -> bool:
     parse 出来的是**纯标题**（「开端」）。直接比字符串永远不等——所以
     先把平台标题的章号前缀剥掉，再比。
 
-    退一步用「包含」比较：平台标题里可能带作者自己加的后缀（「开端（修）」），
-    本地是「开端」。与 verify_content_matches_book 的口径一致（那边也是
-    用 `本地标题 in 平台标题`）。宁可放过一个变形，也不能把没改的章全标成
-    待改写——那会让用户对着几十章「待改写」不敢点确认。
+    平台标题里可能带作者自己加的括注后缀（「开端（修）」「开端【重修】」），
+    本地是「开端」。这类括注一律剥掉再比——**但只剥括注，不做无界的「包含」**。
+
+    为什么不能像 verify_content_matches_book 那样用 `本地标题 in 平台标题`：
+    那条判据会把「本地把标题改短了」也判成没变。2026-12 用户问「按卷更新时
+    章节名要不要一起更新」时实测出来的：
+
+        平台  「第61章 开端前传」      （旧的、长的）
+        本地  「第61章 开端」          （用户刚把标题缩短）
+        `lt in pt` → True → 判成未变 → --only-changed 下这一章**永远改不掉**，
+        而用户看到的就是「标题更新了但平台没变」。
+
+    代价是：作者在平台上手工加的、不带括号的修饰（「开端 修订版」）现在会被
+    判成不同。这正是 `--only-changed` 该有的语义——本地是唯一真相，平台多出来
+    的东西要么以括注形式存在，要么就该被本地版本覆盖。
     """
     pt = (platform_title or "").strip()
     lt = (local_title or "").strip()
@@ -1671,10 +1699,13 @@ def _platform_title_matches(platform_title, local_title: str) -> bool:
         return False
     if pt == lt:
         return True
-    stripped = _strip_chapter_prefix(pt)
+    stripped = _strip_chapter_prefix(pt).strip()
     if stripped == lt:
         return True
-    return lt in pt
+    # 剥掉平台侧尾部的括注/方括号注记再比：「开端（修）」→「开端」。
+    # 只剥**尾部成对括注**，不碰中间的——中间带括号往往是标题本身的写法。
+    core = re.sub(r"\s*[（(【\[][^）)】\]]*[）)】\]]\s*$", "", stripped).strip()
+    return core == lt
 
 
 def volume_sync_plan(volumes: list, platform_items: list, ledger: dict,
@@ -2391,6 +2422,30 @@ async def fill_chapter(page, chapter_num: str | None, title: str, content: str):
     else:
         raise RuntimeError("正文粘贴失败 (字数=0)，请重试")
 
+    # 标题回读校验（与下面的章节号同一套自愈）。
+    #
+    # 2026-12 用户问「按卷更新时章节名要不要更新」时查出来的一处静默失败：
+    # 上面第 2 步是 `if (titleInput) { ... }`，**没有 else**——标题框找不到
+    # （选择器变了、编辑器还没渲染完、页面结构改了）时整段 no-op 返回，正文
+    # 照常写进去、流程照常往下走、汇总照常记成功，而标题还是平台上那个旧的。
+    # 修改模式靠 clear_editor 先把标题清空，两者同时失效时平台上留着旧标题而
+    # 工具报成功；创建模式则直接发出一章无标题（等平台校验拦下才失败）。
+    # 正文有字数校验、章节号有回读，唯独标题什么都没有——而「按卷更新」默认
+    # 整卷重写，标题正是它要刷新的两样东西之一。
+    want_title = (title or "").strip()
+    if want_title:
+        for _ in range(4):
+            got = await page.evaluate(_READ_TITLE_JS)
+            if (got or "").strip() == want_title:
+                break
+            await page.evaluate(_WRITE_TITLE_JS, want_title)
+            await page.wait_for_timeout(300)
+        else:
+            got = await page.evaluate(_READ_TITLE_JS)
+            if (got or "").strip() != want_title:
+                raise RuntimeError(
+                    f"标题未能写入(读到 {got!r}，应为 {want_title!r})，请重试")
+
     # 章节号回读校验：第一次进编辑器时章节号输入框可能尚未就绪/被 React 回灌，
     # 写入静默失效 → 章节号留空 → 发布时平台弹"章节序号只支持阿拉伯数字"，
     # 整章超时重试才偶然成功。这里像正文一样回读验证，没写进去就单独重写该字段
@@ -2408,6 +2463,24 @@ async def fill_chapter(page, chapter_num: str | None, title: str, content: str):
                 raise RuntimeError(
                     f"章节号未能写入(读到 {got!r}，应为 {chapter_num})，请重试")
 
+
+# 标题输入框：与 fill_chapter 第 2 步同一个选择器，别在两处各写一份——
+# 一处改了另一处没改，回读校验就会拿一个永远对不上的框去比，每章都报「标题未能写入」。
+_READ_TITLE_JS = r"""() => {
+    const el = document.querySelector('input[placeholder="请输入标题"]');
+    return el ? (el.value || '') : null;
+}"""
+
+_WRITE_TITLE_JS = r"""(title) => {
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype, 'value').set;
+    const el = document.querySelector('input[placeholder="请输入标题"]');
+    if (!el) return false;
+    nativeSetter.call(el, title);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+}"""
 
 # 章节号输入框：编辑器里第一个可见的、非"标题"的文本输入框（与 fill 写入同口径）。
 _READ_CHAPTER_NUM_JS = r"""() => {

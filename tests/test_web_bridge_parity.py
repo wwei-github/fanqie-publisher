@@ -58,6 +58,7 @@ CAPABILITIES = [
     ("选章节文件夹", "pick_directory"),
     ("扫描/解析章节预览", "scan_chapters"),
     ("卷同步核对（只读）", "volume_sync"),
+    ("按卷更新（改写）", "volume_update"),
     ("排期预览", "preview_schedule"),
     ("抓平台章节列表", "fetch_platform_chapters"),
     ("缺口体检", "run_audit"),
@@ -104,7 +105,9 @@ for fn, label in (
 print("== 危险动作都有二次确认 ==")
 # 「默认预览/干跑、确认后才写」是这套工具的核心约定。四个维护动作里，
 # 三个写平台的都必须过 Modal.confirm；体检是只读，不需要。
-for label in ("doFixSchedule", "doRemap", "doCleanDrafts"):
+# 按卷更新也在内：它改写的是**已发布**章节，改完要重新过审、读者可能收到
+# 更新，且没有撤销按钮——比三个维护按钮更该有二次确认。
+for label in ("doFixSchedule", "doRemap", "doCleanDrafts", "doVolumeUpdate"):
     start = APP.find(f"const {label} = useCallback(")
     check(f"{label} 存在", start >= 0)
     if start < 0:

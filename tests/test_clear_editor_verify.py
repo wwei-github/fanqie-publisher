@@ -95,6 +95,7 @@ class FakePage:
         self.modal_visible = modal_visible
         self.modal_undismissable = modal_undismissable
         self.paste_appends = paste_appends  # 模拟清空失效后粘贴=拼接
+        self.title_field = None
         self.clock = 0.0
         self.keyboard = FakeKeyboard(self)
 
@@ -112,6 +113,13 @@ class FakePage:
             content = args[0][2]
             self.wc = (self.wc + len(content)) if self.paste_appends \
                 else len(content)
+            self.title_field = args[0][1] or None
+            return None
+        if "return el ? (el.value" in js:      # _READ_TITLE_JS
+            return self.title_field
+        if js.strip().startswith("(title)"):   # _WRITE_TITLE_JS
+            self.title_field = args[0]
+            return True
         return None
 
     async def wait_for_timeout(self, ms):

@@ -48,12 +48,20 @@ def run(coro):
 
 # ---------------- fill_chapter 章节号自愈 ----------------
 class FillPage:
-    """模拟编辑器：章节号输入框前 `ready_after` 次写入不就绪（写入丢失）。"""
+    """模拟编辑器：章节号输入框前 `ready_after` 次写入不就绪（写入丢失）。
 
-    def __init__(self, ready_after=0, wc_after_paste=2570):
+    `title_ready_after` 单独一组计数：标题框与章节号框是两个字段，
+    它们的就绪时机不同（真实页面上标题框通常先出现）。
+    """
+
+    def __init__(self, ready_after=0, wc_after_paste=2570,
+                 title_ready_after=0):
         self.num_field = None        # 章节号字段当前值；None=尚不可见
         self.ready_after = ready_after
         self.write_attempts = 0
+        self.title_field = None
+        self.title_ready_after = title_ready_after
+        self.title_attempts = 0
         self.wc = 0
         self.wc_after_paste = wc_after_paste
         self.clock = 0.0
@@ -64,13 +72,26 @@ class FillPage:
         if args and isinstance(args[0], list) and len(args[0]) == 3:
             self.wc = self.wc_after_paste
             self._try_write(args[0][0])
+            self._try_write_title(args[0][1])
             return None
+        if "return el ? (el.value" in js:  # _READ_TITLE_JS
+            return self.title_field
+        if js.strip().startswith("(title)"):  # _WRITE_TITLE_JS
+            self._try_write_title(args[0])
+            return True
         if "return inp.value" in js:  # _READ_CHAPTER_NUM_JS
             return self.num_field
         if js.strip().startswith("(num)"):  # _WRITE_CHAPTER_NUM_JS
             self._try_write(args[0])
             return True
         return None
+
+    def _try_write_title(self, title):
+        if not title:
+            return
+        self.title_attempts += 1
+        if self.title_attempts > self.title_ready_after:
+            self.title_field = str(title)
 
     def _try_write(self, num):
         if not num:
@@ -127,6 +148,49 @@ def test_fill_edit_mode_skips_num_check():
     p = FillPage(ready_after=99)
     err = run(fu.fill_chapter(p, None, "标题", "正" * 2570))
     check("修改模式: 不因章节号失败", err is None, f"err={err!r}")
+
+
+# ---------------- fill_chapter 标题回读自愈（2026-12） ----------------
+def test_fill_self_heals_title():
+    """第一次写标题丢失 → 自愈重写。
+
+    这条守的是「按卷更新把标题刷新回平台」的第二半：`volume_update_matched`
+    会把本地标题一路传到 fill_chapter，但如果写进标题框这一步静默失效，
+    平台上留着的还是旧标题，而汇总照样记「成功」。
+    """
+    p = FillPage(title_ready_after=1)
+    err = run(fu.fill_chapter(p, None, "改过的标题", "正" * 2570))
+    check("标题自愈: 不抛错", err is None, f"err={err!r}")
+    check("标题自愈: 最终写入改过的标题", p.title_field == "改过的标题",
+          f"got={p.title_field!r}")
+
+
+def test_fill_raises_if_title_never_lands():
+    """标题始终写不进去 → 抛错交给上层整章重试，绝不静默放行。
+
+    旧代码里标题那段是 `if (titleInput) { ... }` 且**没有 else**：框找不到就
+    整段 no-op，正文照写、流程照走、成功照记。正文有字数校验、章节号有回读，
+    唯独标题什么都没有。
+    """
+    p = FillPage(title_ready_after=99)
+    err = run(fu.fill_chapter(p, None, "改过的标题", "正" * 2570))
+    check("标题写不进: 抛 RuntimeError", isinstance(err, RuntimeError),
+          f"err={err!r}")
+    check("标题写不进: 错误点名标题", err and "标题" in str(err), f"err={err!r}")
+    check("标题写不进: 不把旧内容当成功", p.title_field is None,
+          f"got={p.title_field!r}")
+
+
+def test_fill_empty_title_is_a_noop():
+    """空标题（章只有一个章号、没有标题文字）不发写入、也不做回读。
+
+    与 clear_editor 留下的空框同语义：平台本来就只显示章号。
+    """
+    p = FillPage(title_ready_after=99)   # 回读永远失败，但空标题不该进入校验
+    err = run(fu.fill_chapter(p, "61", "", "正" * 2570))
+    check("空标题: 不因标题校验失败", err is None, f"err={err!r}")
+    check("空标题: 不尝试写标题", p.title_attempts == 0,
+          f"attempts={p.title_attempts}")
 
 
 # ---------------- _check_editor_validation / 状态机 ----------------
@@ -731,6 +795,9 @@ def main():
     test_fill_self_heals_chapter_num()
     test_fill_raises_if_never_ready()
     test_fill_edit_mode_skips_num_check()
+    test_fill_self_heals_title()
+    test_fill_raises_if_title_never_lands()
+    test_fill_empty_title_is_a_noop()
     test_word_count_when_body_mentions_label()
     test_validation_toast_fails_fast()
     test_body_validation_toast()
