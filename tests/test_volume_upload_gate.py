@@ -276,6 +276,71 @@ check("门在 run_creation_batch 之前",
       < src.find("await fu.run_creation_batch("),
       "门必须挡在真正写平台之前")
 
+print("== 卷名写法不同也要认得是同一卷（2026-12 用户实测报错） ==")
+# 截图里的报错：目标卷「青河夜雨」，弹窗行是「第一卷 青河夜雨」，
+# 页面头部回读成「第一卷： 青河夜雨」——一个冒号 + 空格之差，
+# 旧代码拿整串比，判成「点了确定之后仍关不掉」，而卷其实已经切好。
+_gate_src = (ROOT / "fanqie_upload.py").read_text(encoding="utf-8")
+check("有 volume_parts / volume_names_match",
+      "def volume_parts(" in _gate_src and "def volume_names_match(" in _gate_src)
+check("切卷后回读用宽松判等（不再整串 in / ==）",
+      "if not volume_names_match(display, now):" in _gate_src, "回读判据没换")
+check("弹窗找行用宽松判等",
+      'or volume_names_match(display, r["text"]))' in _gate_src)
+check("已在目标卷的短路也用宽松判等",
+      "if cur and display_name and volume_names_match(display_name, cur):" in _gate_src)
+check("resolve_volume_display_name 兜底用宽松判等",
+      "if volume_names_match(want, t):" in _gate_src)
+
+_same = [
+    ("第一卷 青河夜雨", "第一卷： 青河夜雨"),
+    ("青河夜雨", "第一卷： 青河夜雨"),
+    ("青河夜雨", "第一卷 青河夜雨"),
+    ("第二卷：百道炼长生", "第2卷 百道炼长生"),
+    ("《书》 第一卷： 青河夜雨", "青河夜雨"),
+    ("第一卷： 青河夜雨（第1—60章）", "青河夜雨"),
+]
+for a, b in _same:
+    check(f"「{a}」==「{b}」", _fu.volume_names_match(a, b), "被当成不同卷")
+
+_diff = [
+    ("第一卷 青河夜雨", "第二卷 青河夜雨"),      # 序数不同，名字相同
+    ("第一卷 青河夜雨", "第一卷 青河夜雨二"),    # 名字真的不同
+    ("第一卷 青河夜雨", ""),                     # 读不到
+    ("", ""),
+    ("第一卷，青河夜雨", "第一卷。青河夜雨"),    # 标点不能被压掉
+]
+for a, b in _diff:
+    check(f"「{a}」!=「{b}」", not _fu.volume_names_match(a, b), "被误判成同一卷")
+
+check("resolve_volume_display_name 认识「无前缀 vs 带前缀」",
+      _fu.resolve_volume_display_name(
+          [{"text": "第一卷： 青河夜雨"}], "青河夜雨") == "第一卷： 青河夜雨")
+check("解析结果仍是平台原文（点 DOM 要用原文）",
+      "：" in (_fu.resolve_volume_display_name(
+          [{"text": "第一卷： 青河夜雨"}], "青河夜雨") or ""))
+
+print("== 分卷弹窗的「开着」判定要看可见性（Arco 关闭后仍挂在 DOM 里） ==")
+# Arco Modal 默认 unmountOnExit=false：点完确定，弹窗节点还在，只是
+# 外层 display:none。旧检测只看 textContent，于是永远报告"还开着"。
+check("查询弹窗时检查可见性", "getClientRects().length === 0" in _gate_src)
+check("状态探测也检查可见性",
+      "el.getClientRects().length > 0" in _gate_src)
+check("两处都排除了 display:none",
+      _gate_src.count("display !== 'none'") >= 2)
+
+print("== 分卷弹窗的查询要把「目标卷名」传进去（行可能不带第N卷前缀） ==")
+# 2026-12 用户实测：有的分卷行只写「青河夜雨」，不带序数前缀；
+# 只按「第N卷」找会把整张列表读成空，进而报「分卷弹窗打不开」。
+check("查询 JS 接收 wantName", "(wantName) => {" in _gate_src)
+check("行识别留了「不带前缀的卷名」这条路", "const looksLikeVolume = (t) =>" in _gate_src)
+check("调用点都传了参数（不再有无参调用）",
+      "page.evaluate(_VOLUME_DIALOG_QUERY_JS)" not in _gate_src)
+check("切卷路径传的是目标卷名",
+      "page.evaluate(_VOLUME_DIALOG_QUERY_JS, display_name)" in _gate_src)
+check("一次性切卷路径传的是 want",
+      "page.evaluate(_VOLUME_DIALOG_QUERY_JS, want)" in _gate_src)
+
 print()
 if FAIL:
     print(f"FAILED {FAIL}")

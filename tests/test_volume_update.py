@@ -132,6 +132,46 @@ if m_rows:
     check("editUrl 没有被二次转换抹掉",
           bool(m_rows[0][1].get("editUrl")), str(m_rows[0][1])[:100])
 
+print("== 标题判等：括注后缀算同一章，改短必须算不同（2026-12 用户提问） ==")
+# 用户问「按卷更新时章节名要不要一起更新」。查下来标题确实一路传到编辑器，
+# 但判等这里有个洞：旧实现用 `本地标题 in 平台标题` 兜底，于是
+#
+#   平台「第61章 开端前传」（旧的、长的） / 本地「第61章 开端」（刚改短）
+#
+# 被判成「未变」——`--only-changed` 下这一章永远改不掉，用户看到的就是
+# 「标题更新了但平台没变」。只剥尾部括注，不做无界包含。
+_tm = [
+    ("第61章 甲", "甲", True),
+    ("第61章甲", "甲", True),
+    ("第61章 开端（修）", "开端", True),        # 括注后缀：同一章
+    ("第61章 开端【重修】", "开端", True),
+    ("第61章 开端 [修订]", "开端", True),
+    ("第61章 开端前传", "开端", False),        # 本地改短：必须能发出去
+    ("第61章 开端 修订版", "开端", False),     # 无界「包含」已移除
+    ("第61章 开端（修）后传", "开端", False),  # 只认尾部括注
+]
+for _pt, _lt, _want in _tm:
+    check(f"「{_pt}」vs「{_lt}」= {_want}",
+          fu._platform_title_matches(_pt, _lt) is _want,
+          f"got={fu._platform_title_matches(_pt, _lt)}")
+
+print("== 只改标题、正文没动 → 在 --only-changed 口径下也要进待改写 ==")
+_t = Path(tempfile.mkdtemp())
+_tf = _t / "第一卷 改标题.md"
+_tf.write_text("# 第61章 开端\n\n正文甲。\n", encoding="utf-8")
+_tv, _ = fu.parse_volume_files([_tf])
+# 平台上是改短之前的旧标题（比本地长）
+_plat = [{"title": "第61章 开端前传", "item_id": "9", "display_status": 1,
+          "volume_name": "改标题"}]
+_plan = fu.volume_sync_plan(_tv, _plat, {}, BOOK,
+                            platform_volumes=[{"volume_name": "改标题"}])
+check("标题改短 → 进待改写（旧实现会判成未变）",
+      len(_plan["volumes"][0]["changed"]) == 1,
+      str(_plan["volumes"][0]["changed"]))
+_m = fu.volume_update_matched(_plan, "改标题", _tv, BOOK)
+check("构造出的 matched 带的是新标题", _m and _m[0][3] == "开端",
+      str(_m[0][3] if _m else None))
+
 print("== 卷名对不上时返回空，不瞎猜 ==")
 check("卷名不符 → 空列表",
       fu.volume_update_matched(plan, "不存在的卷", vols, BOOK) == [])
