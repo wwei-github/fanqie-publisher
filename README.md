@@ -470,6 +470,32 @@ python fanqie_upload.py clean-drafts --run    # 真的删
 >
 > Windows 计划任务用 `pythonw.exe "<仓库>\fanqie_upload.py" audit --daily`（`pythonw` 无控制台窗口）；macOS / Linux 用 `crontab -e` 加 `10 0 * * * cd <仓库> && python3 fanqie_upload.py audit --daily`。
 
+## 起点作家助手（拟人逐字投稿）
+
+除了番茄作家，现在也支持在 **WebView 界面**（`python fanqie_web.py` 顶栏切换「起点作家助手」）和 **命令行** 里向起点作家助手批量投稿，按人类真实手速逐字敲入章节标题与正文：
+
+- **后台接管与自动兜底**：优先探测本机「作家助手」桌面端是否开放调试端口（`--remote-debugging-port`）；若客户端禁用调试端口（本机实测即此情形），自动改用 Playwright 后台驱动同账号云同步的 `write.qq.com` 网页版，不抢占用户鼠标与键盘焦点。
+- **拟人节奏与错字自愈**：默认 **60～150 字/分**（单章约 20～40 分钟），叠加章节手速漂移、对数正态按键分布、标点/段落/长思考停顿及约 1% 正文安全区错字回删；全程不走剪贴板。
+- **零差错回读与断点续打**：标题与每段正文都会从编辑器 DOM 回读比对，发现吞字自动补齐，发布前全文逐字核对；中断时自动保存草稿与断点（`.qidian_checkpoint.json`），续打前校验原稿未改动且草稿为精确前缀，拒绝盲目拼接。
+- **防休眠与两道发布防线**：macOS 自动拉起 `caffeinate -i -w <pid>` 防止系统空闲休眠断连（允许屏幕熄灭省电）；发布同样要求接口/状态转移确认与批末真实章节列表对账，立即发布 / 定时发布单章失败即中止整批、不跳章继续。
+
+```bash
+# 1. 探测本机桌面端与调试端口可用性
+python fanqie_upload.py qidian probe
+
+# 2. 人工登录起点并保存会话（独立保存在 .auth_qidian.json）
+python fanqie_upload.py qidian login
+
+# 3. 列出起点作品及 Book ID
+python fanqie_upload.py qidian books
+
+# 4. 拟人逐字上传（默认存草稿；可加 --publish 或 --schedule）
+python fanqie_upload.py qidian upload ./chapters --book-id <ID>
+python fanqie_upload.py qidian upload ./chapters --book-id <ID> \
+  --schedule 2026-12-20 --per-day 2 --time 08:00,20:00 \
+  --wpm-min 60 --wpm-max 150 --typo-rate 0.01
+```
+
 ## 配置文件
 
 `config.json` 首次运行自动生成，GUI 会把部分设置写回：

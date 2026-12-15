@@ -48,10 +48,10 @@
 - Modify: `.gitignore`
 - Create: `docs/superpowers/plans/2026-12-15-qidian-human-typing.md`
 
-- [ ] **Step 1: 创建并切换分支**
+- [x] **Step 1: 创建并切换分支**
   `git checkout -b feat/qidian-human-typing`
-- [ ] **Step 2: 更新 `.gitignore` 增加 `.qidian_checkpoint.json`**
-- [ ] **Step 3: 写入本实施计划并提交**
+- [x] **Step 2: 更新 `.gitignore` 增加 `.qidian_checkpoint.json`**
+- [x] **Step 3: 写入本实施计划并提交**
   `git add .gitignore docs/superpowers/plans/2026-12-15-qidian-human-typing.md`
   `git commit -m "docs(qidian): 添加起点拟人投稿实施计划并忽略断点文件"`
 
@@ -68,12 +68,12 @@
 **Interfaces:**
 - Produces: `QIDIAN_WEB_URL`, `QIDIAN_CHECKPOINT_FILE_NAME`, `QIDIAN_AUTH_FILE_PREFIX`, `QIDIAN_DEFAULT_CONFIG`, `QIDIAN_MODE_SPEC`, `QIDIAN_VOCAB`, `normalize_qidian_config(raw: dict | None) -> dict`
 
-- [ ] **Step 1: 编写失败测试 `tests/test_qidian_vocab.py`**
+- [x] **Step 1: 编写失败测试 `tests/test_qidian_vocab.py`**
   覆盖默认配置值（`wpm_min=60`, `wpm_max=150`, `typo_rate=0.01`, `ime_mode="char"`, `prevent_sleep=True`）、布尔值防误判、上下限钳位、`wpm_min > wpm_max` 修正、非法枚举值回退以及 `QIDIAN_VOCAB` 必要键完整性。
-- [ ] **Step 2: 运行 `.venv/bin/python tests/test_qidian_vocab.py` 确认因模块缺失失败**
-- [ ] **Step 3: 实现 `platforms/__init__.py`、`platforms/qidian/vocab.py`、`platforms/qidian/__init__.py`**
-- [ ] **Step 4: 运行 `.venv/bin/python tests/test_qidian_vocab.py` 与 `pyflakes` 确认全绿**
-- [ ] **Step 5: 提交 `feat(qidian): 添加起点词表、默认配置与参数规范化`**
+- [x] **Step 2: 运行 `.venv/bin/python tests/test_qidian_vocab.py` 确认因模块缺失失败**
+- [x] **Step 3: 实现 `platforms/__init__.py`、`platforms/qidian/vocab.py`、`platforms/qidian/__init__.py`**
+- [x] **Step 4: 运行 `.venv/bin/python tests/test_qidian_vocab.py` 与 `pyflakes` 确认全绿**
+- [x] **Step 5: 提交 `feat(qidian): 添加起点词表、默认配置与参数规范化`**
 
 ---
 
@@ -86,12 +86,12 @@
 **Interfaces:**
 - Produces: `SleepInhibitor(enabled=True, platform=None, popen_fn=None, windll_fn=None, pid=None)`，支持同步 `with` 与异步 `async with`、`.start()`, `.stop()`, `.active`
 
-- [ ] **Step 1: 编写失败测试 `tests/test_qidian_power.py`**
+- [x] **Step 1: 编写失败测试 `tests/test_qidian_power.py`**
   注入 fake `popen_fn` 与 `windll_fn`，覆盖 macOS `caffeinate -i -w <pid>` 启停与异常释放、命令缺失降级、Windows `SetThreadExecutionState` 启停、禁用/Linux 空操作、`async with` 与幂等 `stop()`。
-- [ ] **Step 2: 运行 `.venv/bin/python tests/test_qidian_power.py` 确认失败**
-- [ ] **Step 3: 实现 `platforms/qidian/power.py`**
-- [ ] **Step 4: 运行 `.venv/bin/python tests/test_qidian_power.py` 与 `pyflakes` 确认通过**
-- [ ] **Step 5: 提交 `feat(qidian): 添加跨平台防休眠上下文管理器`**
+- [x] **Step 2: 运行 `.venv/bin/python tests/test_qidian_power.py` 确认失败**
+- [x] **Step 3: 实现 `platforms/qidian/power.py`**
+- [x] **Step 4: 运行 `.venv/bin/python tests/test_qidian_power.py` 与 `pyflakes` 确认通过**
+- [x] **Step 5: 提交 `feat(qidian): 添加跨平台防休眠上下文管理器`**
 
 ---
 
@@ -105,12 +105,12 @@
 - Consumes: `fanqie_upload.RENAME_RETRIES`, `fanqie_upload.RENAME_BACKOFF_S`, `fanqie_upload.SCRIPT_DIR`
 - Produces: `normalize_text(text)`, `text_sha256(text)`, `QidianCheckpoint`, `CheckpointStore`, `evaluate_resume(...) -> tuple[str, int, str]`
 
-- [ ] **Step 1: 编写失败测试 `tests/test_qidian_checkpoint.py`**
+- [x] **Step 1: 编写失败测试 `tests/test_qidian_checkpoint.py`**
   覆盖原子写/读/删、损坏 JSON 容错、精确前缀匹配返回 `("resume", offset, msg)`、完整匹配返回 `("complete", ...)`、SHA 变化或编辑区被改写返回 `("conflict", 0, ...)`、富文本 `\r\n`/`\u00a0`/`\u200b` 归一化。
-- [ ] **Step 2: 运行 `.venv/bin/python tests/test_qidian_checkpoint.py` 确认失败**
-- [ ] **Step 3: 实现 `platforms/qidian/checkpoint.py`**
-- [ ] **Step 4: 运行 `.venv/bin/python tests/test_qidian_checkpoint.py` 与 `pyflakes` 确认通过**
-- [ ] **Step 5: 提交 `feat(qidian): 添加断点续打台账与前缀安全校验`**
+- [x] **Step 2: 运行 `.venv/bin/python tests/test_qidian_checkpoint.py` 确认失败**
+- [x] **Step 3: 实现 `platforms/qidian/checkpoint.py`**
+- [x] **Step 4: 运行 `.venv/bin/python tests/test_qidian_checkpoint.py` 与 `pyflakes` 确认通过**
+- [x] **Step 5: 提交 `feat(qidian): 添加断点续打台账与前缀安全校验`**
 
 ---
 
@@ -123,12 +123,12 @@
 **Interfaces:**
 - Produces: `is_cjk`, `char_to_pinyin`, `TypingConfig`, `TypingProgress`, `TypingResult`, `CadenceModel`, `HumanTyper`
 
-- [ ] **Step 1: 编写失败测试 `tests/test_qidian_human_typer.py`**
+- [x] **Step 1: 编写失败测试 `tests/test_qidian_human_typer.py`**
   构造模拟 `FakeCDPEditor` 维护组合缓冲与文本缓冲并拦截任何 `paste` 事件，验证：400 字含 A/B/C 三类错字回删后 100% 精确还原；800 字默认手速（60～150 字/分）非均匀右偏分布与长思考/标点/段落停顿；标题模式零错字；断点 `start_offset` 续打；暂停恢复与取消立即返回 `stopped`。
-- [ ] **Step 2: 运行 `.venv/bin/python tests/test_qidian_human_typer.py` 确认失败**
-- [ ] **Step 3: 实现 `platforms/qidian/human_typer.py`**
-- [ ] **Step 4: 运行 `.venv/bin/python tests/test_qidian_human_typer.py` 与 `pyflakes` 确认通过**
-- [ ] **Step 5: 提交 `feat(qidian): 实现拟人打字机引擎与 CDP IME 错字回删模拟`**
+- [x] **Step 2: 运行 `.venv/bin/python tests/test_qidian_human_typer.py` 确认失败**
+- [x] **Step 3: 实现 `platforms/qidian/human_typer.py`**
+- [x] **Step 4: 运行 `.venv/bin/python tests/test_qidian_human_typer.py` 与 `pyflakes` 确认通过**
+- [x] **Step 5: 提交 `feat(qidian): 实现拟人打字机引擎与 CDP IME 错字回删模拟`**
 
 ---
 
@@ -144,20 +144,20 @@
 - Produces: `find_qidian_app_candidates`, `probe_cdp_port`, `probe_qidian_desktop`, `format_probe_report`, `cmd_probe`
 - CLI: `python fanqie_upload.py qidian probe [--app-path PATH] [--port 9223] [--timeout 10] [--keep-open]`
 
-- [ ] **Step 1: 编写失败测试 `tests/test_qidian_probe.py`**
+- [x] **Step 1: 编写失败测试 `tests/test_qidian_probe.py`**
   覆盖 macOS `.app` 扫描、无客户端回退 `web`、CDP 端口无响应回退 `web` 并清理进程、CDP 正常返回 `electron`、以及 `qidian -h` / `qidian probe -h` CLI 帮助输出。
-- [ ] **Step 2: 运行 `.venv/bin/python tests/test_qidian_probe.py` 确认失败**
-- [ ] **Step 3: 实现 `platforms/qidian/probe.py` 并接入 `fanqie_upload.py`**
-- [ ] **Step 4: 运行 `.venv/bin/python tests/test_qidian_probe.py` 与 `pyflakes` 确认通过**
-- [ ] **Step 5: 提交 `feat(qidian): 添加 Phase 0 客户端 CDP 探测与 qidian probe 命令`**
+- [x] **Step 2: 运行 `.venv/bin/python tests/test_qidian_probe.py` 确认失败**
+- [x] **Step 3: 实现 `platforms/qidian/probe.py` 并接入 `fanqie_upload.py`**
+- [x] **Step 4: 运行 `.venv/bin/python tests/test_qidian_probe.py` 与 `pyflakes` 确认通过**
+- [x] **Step 5: 提交 `feat(qidian): 添加 Phase 0 客户端 CDP 探测与 qidian probe 命令`**
 
 ---
 
 ### Task 7: 阶段回归验证与本机 Phase 0 实机探测
 
-- [ ] **Step 1: 运行全仓 `tests/test_*.py`、工具自检、CLI `-h` 冒烟与 `pyflakes`**
-- [ ] **Step 2: 在本机运行 `.venv/bin/python fanqie_upload.py qidian probe` 获取真实探测结果**
-- [ ] **Step 3: 根据实测探测结论细化并执行后续 Phase 2（`driver_base.py` / `selectors.py` / `driver_electron.py` 或 `driver_web.py` / `runner.py`）与 Phase 3（`qidian login/books/upload` + WebView 平台切换与仪表盘）**
+- [x] **Step 1: 运行全仓 `tests/test_*.py`、工具自检、CLI `-h` 冒烟与 `pyflakes`**
+- [x] **Step 2: 在本机运行 `.venv/bin/python fanqie_upload.py qidian probe` 获取真实探测结果**
+- [x] **Step 3: 根据实测探测结论细化并执行后续 Phase 2（`driver_base.py` / `selectors.py` / `driver_electron.py` 或 `driver_web.py` / `runner.py`）与 Phase 3（`qidian login/books/upload` + WebView 平台切换与仪表盘）**
 
 ---
 
