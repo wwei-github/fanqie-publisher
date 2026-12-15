@@ -8,6 +8,12 @@ from platforms.qidian.checkpoint import (
     normalize_text,
     text_sha256,
 )
+from platforms.qidian.cli import (
+    attach_qidian_schedule,
+    dispatch_qidian_command,
+    load_qidian_chapters,
+    register_qidian_subparser,
+)
 from platforms.qidian.driver_base import (
     PlaywrightQidianDriverBase,
     QidianAuthRequiredError,
@@ -100,13 +106,16 @@ __all__ = [
     "TypingProgress",
     "TypingResult",
     "WEB_SELECTORS",
+    "attach_qidian_schedule",
     "char_to_pinyin",
     "create_qidian_driver",
+    "dispatch_qidian_command",
     "evaluate_resume",
     "find_qidian_app_candidates",
     "format_probe_report",
     "interpret_qidian_api_response",
     "is_cjk",
+    "load_qidian_chapters",
     "load_selectors",
     "normalize_qidian_config",
     "normalize_text",
@@ -114,6 +123,7 @@ __all__ = [
     "probe_qidian_desktop",
     "qidian_auth_path",
     "reconcile_published_chapters",
+    "register_qidian_subparser",
     "save_qidian_auth_atomic",
     "scan_qidian_accounts",
     "text_sha256",

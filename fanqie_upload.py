@@ -8960,16 +8960,8 @@ def main():
                     help="合并所有卷一起排（不加则只排当前卷）")
 
     # qidian: 起点「作家助手」拟人逐字投稿子命令组
-    qd = sub.add_parser("qidian", help="起点「作家助手」拟人逐字投稿工具")
-    qd_sub = qd.add_subparsers(dest="qidian_command")
-    qd_probe = qd_sub.add_parser(
-        "probe",
-        help="探测本机起点「作家助手」桌面端及 --remote-debugging-port 可用性",
-    )
-    qd_probe.add_argument("--app-path", default="", help="手动指定桌面客户端路径")
-    qd_probe.add_argument("--port", type=int, default=9223, help="CDP 调试端口 (默认 9223)")
-    qd_probe.add_argument("--timeout", type=float, default=10.0, help="端口等待超时秒数 (默认 10)")
-    qd_probe.add_argument("--keep-open", action="store_true", help="探测后不关闭临时拉起的客户端")
+    from platforms.qidian.cli import dispatch_qidian_command, register_qidian_subparser
+    qd = register_qidian_subparser(sub)
 
     args = parser.parse_args()
     setup_logging(LOG_FILE)
@@ -9007,11 +8999,7 @@ def main():
     elif args.command == "reschedule":
         asyncio.run(cmd_reschedule_cli(args))
     elif args.command == "qidian":
-        if getattr(args, "qidian_command", None) == "probe":
-            from platforms.qidian.probe import cmd_probe
-            sys.exit(asyncio.run(cmd_probe(args)))
-        else:
-            qd.print_help()
+        sys.exit(dispatch_qidian_command(args, qd))
     else:
         parser.print_help()
 
