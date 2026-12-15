@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Button, Progress, Tabs, Tooltip, Message, Modal, Alert, Select,
+  Button, Progress, Radio, Tabs, Tooltip, Message, Modal, Alert, Select,
 } from '@arco-design/web-react';
 import { bridge } from './api';
 import { AccountBar } from './components/AccountBar';
@@ -8,10 +8,12 @@ import { GuideBar } from './components/GuideBar';
 import { LoginPrompt } from './components/LoginPrompt';
 import { LogPanel } from './components/LogPanel';
 import { ModePanel } from './components/ModePanel';
+import { QidianPanel } from './components/QidianPanel';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import type {
-  AppState, AuditResult, Book, BusEvent, Mode, PlatformChapter,
-  RunResult, ScanResult, SchedulePreview, Vocab, VolumeSyncPlan,
+  AppState, AuditResult, Book, BusEvent, Mode, Platform, PlatformChapter,
+  QidianCheckpointInfo, QidianConfig, QidianMode, QidianProbeReport,
+  RunResult, ScanResult, SchedulePreview, TypingStatus, Vocab, VolumeSyncPlan,
 } from './types';
 
 const EMPTY_VOCAB: Vocab = {
@@ -78,6 +80,25 @@ export function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginWaiting, setLoginWaiting] = useState(false);
+  const [loginPlatform, setLoginPlatform] = useState<Platform>('fanqie');
+
+  const [platform, setPlatform] = useState<Platform>('fanqie');
+  const [qidianConfig, setQidianConfig] = useState<QidianConfig>({
+    driver: 'auto', app_path: '', cdp_port: 9223, wpm_min: 60, wpm_max: 150,
+    typo_rate: 0.01, ime_mode: 'char', prevent_sleep: true, headless: false,
+  });
+  const [qidianLoggedIn, setQidianLoggedIn] = useState(false);
+  const [qidianBooks, setQidianBooks] = useState<Book[]>([]);
+  const [qidianBookId, setQidianBookId] = useState('');
+  const [qidianVolume, setQidianVolume] = useState('');
+  const [qidianMode, setQidianMode] = useState<QidianMode>('draft');
+  const [qidianBooksLoading, setQidianBooksLoading] = useState(false);
+  const [qidianProbing, setQidianProbing] = useState(false);
+  const [qidianProbeReport, setQidianProbeReport] = useState<QidianProbeReport | null>(null);
+  const [qidianCheckpoint, setQidianCheckpoint] = useState<QidianCheckpointInfo | null>(null);
+  const [qidianResumePolicy, setQidianResumePolicy] = useState<'ask' | 'discard' | 'skip'>('ask');
+  const [qidianPaused, setQidianPaused] = useState(false);
+  const [typingStatus, setTypingStatus] = useState<TypingStatus | null>(null);
 
   const cursorRef = useRef(0);
   // 已汇报过的事件序号。events 只追加不清空，靠这两个游标保证「一条 result
@@ -105,6 +126,15 @@ export function App() {
         setTimes(s.config.default_time || '08:00');
         setAutoContinue(Boolean(s.config.auto_continue));
         setCollapsed(Boolean(s.guiState.guidance_collapsed));
+        if (s.guiState.active_platform === 'qidian') setPlatform('qidian');
+        if (s.qidian) {
+          setQidianConfig(s.qidian.config);
+          setQidianLoggedIn(Boolean(s.qidian.loggedIn));
+          setQidianCheckpoint(s.qidian.checkpoint);
+        }
+        if (typeof s.guiState.last_qidian_book_id === 'string') {
+          setQidianBookId(s.guiState.last_qidian_book_id);
+        }
       } catch (e) {
         Message.error(`初始化失败：${String(e)}`);
       }
@@ -131,6 +161,13 @@ export function App() {
           for (const e of r.events) {
             if (e.kind === 'progress' && e.scope === 'batch') {
               setProgress({ done: e.done ?? 0, total: e.total ?? 0 });
+            } else if (e.kind === 'progress' && e.scope === 'typing') {
+              setTypingStatus({
+                done: e.done ?? 0,
+                total: e.total ?? 0,
+                liveWpm: Number(e.liveWpm ?? 0),
+                etaSeconds: Number(e.etaSeconds ?? 0),
+              });
             }
           }
         }
@@ -517,6 +554,15 @@ export function App() {
     }
     setRunning(false);
     setBusy(false);
+    setQidianPaused(false);
+    setTypingStatus(null);
+    void bridge.getState().then((s) => {
+      setState(s);
+      if (s.qidian) {
+        setQidianLoggedIn(Boolean(s.qidian.loggedIn));
+        setQidianCheckpoint(s.qidian.checkpoint);
+      }
+    }).catch(() => {});
   }, [events]);
 
   // alert / error 事件同样按序号去重：它们是「后端希望用户知道」的一次性
@@ -542,26 +588,31 @@ export function App() {
   // 排期预览
   useEffect(() => {
     if (!scan?.rows.length) { setSchedulePreview(null); return; }
-    if (mode !== 'schedule' && mode !== 'reschedule') { setSchedulePreview(null); return; }
+    const activeSched = platform === 'qidian'
+      ? qidianMode === 'schedule'
+      : (mode === 'schedule' || mode === 'reschedule');
+    if (!activeSched) { setSchedulePreview(null); return; }
     void (async () => {
       const r = await bridge.previewSchedule(
         scan.rows.length, startDate, times, perDay);
       setSchedulePreview(r.ok ? r : null);
     })();
-  }, [scan?.rows.length, startDate, times, perDay, mode]);
+  }, [scan?.rows.length, startDate, times, perDay, mode, platform, qidianMode]);
 
   const handleCta = useCallback(async () => {
-    if (cta.act === 'login') { setLoginOpen(true); return; }
+    if (cta.act === 'login') { setLoginPlatform('fanqie'); setLoginOpen(true); return; }
     if (cta.act === 'books') { await refreshBooks(); return; }
     if (cta.act === 'dir') { await pickDir(); return; }
     await startRun();
   }, [cta.act, refreshBooks, pickDir, startRun]);
 
   const startLogin = useCallback(async (name: string) => {
-    const r = await bridge.startLogin(name);
+    const r = loginPlatform === 'qidian'
+      ? await bridge.qidianStartLogin(name, qidianConfig.driver)
+      : await bridge.startLogin(name);
     if (!r.ok) { Message.error(r.error ?? '无法开始登录'); return; }
     setLoginWaiting(true);
-  }, []);
+  }, [loginPlatform, qidianConfig.driver]);
 
   // ---- 三个维护工具 ----
   // 每个都遵循同一条约定：**先预览，确认后才写平台**。修复排期只改时刻；
@@ -667,7 +718,9 @@ export function App() {
   }, [bookId, dir, running, vocab.pickBookMsg, vocab.pickDirMsg]);
 
   const finishLogin = useCallback(async () => {
-    const r = await bridge.finishLogin();
+    const r = loginPlatform === 'qidian'
+      ? await bridge.qidianFinishLogin()
+      : await bridge.finishLogin();
     if (!r.ok) { Message.error(r.error ?? '保存失败'); return; }
     setLoginWaiting(false);
     setLoginOpen(false);
@@ -675,9 +728,102 @@ export function App() {
     window.setTimeout(async () => {
       const s = await bridge.getState();
       setState(s);
+      if (s.qidian) {
+        setQidianLoggedIn(Boolean(s.qidian.loggedIn));
+        setQidianCheckpoint(s.qidian.checkpoint);
+      }
       Message.success('登录已保存');
     }, 600);
-  }, []);
+  }, [loginPlatform]);
+
+  const probeQidian = useCallback(async () => {
+    setQidianProbing(true);
+    try {
+      const rep = await bridge.qidianProbe(qidianConfig.app_path, qidianConfig.cdp_port);
+      setQidianProbeReport(rep);
+      Message.info(rep.reason);
+    } catch (e) {
+      Message.error(String(e));
+    } finally {
+      setQidianProbing(false);
+    }
+  }, [qidianConfig.app_path, qidianConfig.cdp_port]);
+
+  const refreshQidianBooks = useCallback(async () => {
+    setQidianBooksLoading(true);
+    try {
+      const r = await bridge.qidianRefreshBooks(state?.qidian?.currentAccount ?? '', qidianConfig.driver);
+      if (!r.ok) {
+        Message.warning(r.error ?? '读取起点作品失败');
+        return;
+      }
+      setQidianBooks(r.books ?? []);
+      Message.success(`找到 ${r.books?.length ?? 0} 部起点作品`);
+    } finally {
+      setQidianBooksLoading(false);
+    }
+  }, [state?.qidian?.currentAccount, qidianConfig.driver]);
+
+  const startQidianRun = useCallback(async () => {
+    if (running) {
+      await bridge.qidianStopRun();
+      return;
+    }
+    if (!qidianBookId.trim()) { Message.warning('请先选择或填写起点作品 Book ID'); return; }
+    if (!(scan && scan.rows.length)) { Message.warning(vocab.pickDirMsg); return; }
+
+    const count = scan.rows.length;
+    if (qidianMode !== 'draft') {
+      const ok = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '确认起点拟人投稿',
+          content: `即将向起点作品 ${qidianBookId} 逐字输入并${qidianMode === 'schedule' ? '定时发布' : '立即发布'} ${count} 章（按 ${qidianConfig.wpm_min}～${qidianConfig.wpm_max} 字/分）。`,
+          okText: '确认开始',
+          cancelText: '再想想',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!ok) return;
+    }
+
+    setBusy(true);
+    setQidianPaused(false);
+    setTypingStatus(null);
+    setProgress({ done: 0, total: count });
+    jobLabelRef.current = '起点投稿';
+    setRunning(true);
+    try {
+      const r = await bridge.qidianStartRun({
+        bookId: qidianBookId.trim(),
+        volume: qidianVolume.trim(),
+        directory: dir,
+        mode: qidianMode,
+        startDate,
+        perDay,
+        times,
+        unique_titles: unique,
+        before: filterOn && filterOp === '早于' ? filterDate : undefined,
+        after: filterOn && filterOp === '晚于' ? filterDate : undefined,
+        resumePolicy: qidianResumePolicy,
+        account: state?.qidian?.currentAccount ?? '',
+        qidianConfig,
+      });
+      if (!r.ok) {
+        Message.error(r.error ?? '无法启动起点任务');
+        setRunning(false);
+        setBusy(false);
+      }
+    } catch (e) {
+      Message.error(String(e));
+      setRunning(false);
+      setBusy(false);
+    }
+  }, [
+    running, qidianBookId, qidianVolume, scan, dir, qidianMode, startDate, perDay,
+    times, unique, filterOn, filterOp, filterDate, qidianResumePolicy,
+    state?.qidian?.currentAccount, qidianConfig, vocab.pickDirMsg,
+  ]);
 
   if (!state) {
     return <div style={{ padding: 40, color: 'var(--c-ink-soft)' }}>正在加载…</div>;
@@ -688,49 +834,137 @@ export function App() {
   return (
     <div className="app-shell">
       <div className="brand">
-        <div className="brand-name">番茄作家 <span className="dot">·</span> 连载发布工作台</div>
-        <div className="brand-links">
-          <a onClick={() => window.open(vocab.ghUrl, '_blank')}>GitHub ↗</a>
+        <div className="brand-name">
+          {platform === 'qidian' ? state.qidian.vocab.platformQidian : state.qidian.vocab.platformFanqie}
+          {' '}<span className="dot">·</span> 连载发布工作台
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <Radio.Group
+            type="button"
+            size="small"
+            value={platform}
+            disabled={busy || running}
+            onChange={(v) => {
+              const next = v as Platform;
+              setPlatform(next);
+              void bridge.saveUiState({ active_platform: next });
+            }}
+          >
+            <Radio value="fanqie">{state.qidian.vocab.platformFanqie}</Radio>
+            <Radio value="qidian">{state.qidian.vocab.platformQidian}</Radio>
+          </Radio.Group>
+          <div className="brand-links">
+            <a onClick={() => window.open(vocab.ghUrl, '_blank')}>GitHub ↗</a>
+          </div>
         </div>
       </div>
 
-      <div style={{ marginBottom: 12 }}>
-        <AccountBar
-          vocab={vocab}
-          accounts={state.accounts}
-          current={state.currentAccount}
-          loggedIn={state.loggedIn}
-          onSwitch={async (name) => {
-            const r = await bridge.switchAccount(name);
-            if (!r.ok) Message.error(r.error ?? '切换失败');
-            const s = await bridge.getState();
-            setState(s);
-            setBooks([]);
-            setBookId(s.guiState.last_book_id ?? '');
-          }}
-          onLogin={() => setLoginOpen(true)}
-          disabled={busy}
-        />
-      </div>
+      {platform === 'fanqie' && (
+        <>
+          <div style={{ marginBottom: 12 }}>
+            <AccountBar
+              vocab={vocab}
+              accounts={state.accounts}
+              current={state.currentAccount}
+              loggedIn={state.loggedIn}
+              onSwitch={async (name) => {
+                const r = await bridge.switchAccount(name);
+                if (!r.ok) Message.error(r.error ?? '切换失败');
+                const s = await bridge.getState();
+                setState(s);
+                setBooks([]);
+                setBookId(s.guiState.last_book_id ?? '');
+              }}
+              onLogin={() => { setLoginPlatform('fanqie'); setLoginOpen(true); }}
+              disabled={busy}
+            />
+          </div>
 
-      <GuideBar
-        vocab={vocab}
-        step={step}
-        hint={hint}
-        ctaLabel={cta.label}
-        ctaDisabled={cta.disabled}
-        onCta={() => void handleCta()}
-        collapsed={collapsed}
-        onToggleCollapse={() => {
-          const next = !collapsed;
-          setCollapsed(next);
-          void bridge.saveUiState({ guidance_collapsed: next });
-        }}
-      />
+          <GuideBar
+            vocab={vocab}
+            step={step}
+            hint={hint}
+            ctaLabel={cta.label}
+            ctaDisabled={cta.disabled}
+            onCta={() => void handleCta()}
+            collapsed={collapsed}
+            onToggleCollapse={() => {
+              const next = !collapsed;
+              setCollapsed(next);
+              void bridge.saveUiState({ guidance_collapsed: next });
+            }}
+          />
+        </>
+      )}
 
       <div className="main-grid">
         <div>
+          {platform === 'qidian' && (
+            <QidianPanel
+              vocab={state.qidian.vocab}
+              config={qidianConfig}
+              onConfigPatch={(patch) => {
+                const next = { ...qidianConfig, ...patch };
+                setQidianConfig(next);
+                void bridge.qidianSaveConfig(patch).then((res) => {
+                  if (res.config) setQidianConfig(res.config);
+                });
+              }}
+              modeSpec={state.qidian.modeSpec}
+              mode={qidianMode}
+              onModeChange={setQidianMode}
+              loggedIn={qidianLoggedIn}
+              onLogin={() => { setLoginPlatform('qidian'); setLoginOpen(true); }}
+              probeReport={qidianProbeReport}
+              probing={qidianProbing}
+              onProbe={() => void probeQidian()}
+              books={qidianBooks}
+              bookId={qidianBookId}
+              onBookChange={(id) => {
+                setQidianBookId(id);
+                void bridge.saveUiState({ last_qidian_book_id: id });
+              }}
+              onRefreshBooks={() => void refreshQidianBooks()}
+              booksLoading={qidianBooksLoading}
+              volume={qidianVolume}
+              onVolumeChange={setQidianVolume}
+              startDate={startDate}
+              onStartDate={setStartDate}
+              perDay={perDay}
+              perDayMin={state.perDayMin}
+              perDayMax={state.perDayMax}
+              onPerDay={setPerDay}
+              times={times}
+              onTimes={setTimes}
+              checkpoint={qidianCheckpoint}
+              resumePolicy={qidianResumePolicy}
+              onResumePolicyChange={setQidianResumePolicy}
+              onClearCheckpoint={() => {
+                void bridge.qidianClearCheckpoint().then(() => {
+                  setQidianCheckpoint(null);
+                  Message.info('已清空断点，将从头敲入');
+                });
+              }}
+              running={running}
+              paused={qidianPaused}
+              typingStatus={typingStatus}
+              onPause={() => {
+                void bridge.qidianPauseRun().then((r) => {
+                  if (r.ok) setQidianPaused(true);
+                });
+              }}
+              onResume={() => {
+                void bridge.qidianResumeRun().then((r) => {
+                  if (r.ok) setQidianPaused(false);
+                });
+              }}
+              onStopSave={() => void bridge.qidianStopRun()}
+              disabled={busy}
+            />
+          )}
+
           <WorkspacePanel
+            hideBookPicker={platform === 'qidian'}
             vocab={vocab}
             books={books}
             bookId={bookId}
@@ -763,7 +997,8 @@ export function App() {
             disabled={busy}
           />
 
-          <ModePanel
+          {platform === 'fanqie' && (
+            <ModePanel
             vocab={vocab}
             modeSpec={state.modeSpec}
             mode={mode}
@@ -804,6 +1039,7 @@ export function App() {
             onReschedFilter={(op, num) => { setReschedFilterOp(op); setReschedFilterNum(num); }}
             disabled={busy}
           />
+          )}
         </div>
 
         <div>
@@ -912,7 +1148,7 @@ export function App() {
         </div>
       </div>
 
-      <div className="action-bar">
+      <div className="action-bar" style={{ display: platform === 'fanqie' ? undefined : 'none' }}>
         <Button
           type="primary"
           onClick={() => void startRun()}
@@ -970,11 +1206,36 @@ export function App() {
         </span>
       </div>
 
+      {platform === 'qidian' && (
+        <div className="action-bar">
+          <Button
+            type="primary"
+            status={running ? 'danger' : undefined}
+            onClick={() => void startQidianRun()}
+            disabled={!running && busy}
+          >
+            {running ? state.qidian.vocab.btnStopSave : '开始起点投稿'}
+          </Button>
+          <div className="progress-wrap">
+            <Progress
+              percent={progress.total ? (progress.done / progress.total) * 100 : 0}
+              showText={false}
+            />
+          </div>
+          <span style={{ fontSize: 12, color: 'var(--c-ink-soft)', minWidth: 52, textAlign: 'right' }}>
+            {progress.total ? `${progress.done}/${progress.total}` : ''}
+          </span>
+        </div>
+      )}
+
       <LoginPrompt
         open={loginOpen}
         waiting={loginWaiting}
         onClose={async () => {
-          if (loginWaiting) await bridge.cancelLogin();
+          if (loginWaiting) {
+            if (loginPlatform === 'qidian') await bridge.qidianCancelLogin();
+            else await bridge.cancelLogin();
+          }
           setLoginOpen(false);
           setLoginWaiting(false);
         }}

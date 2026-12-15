@@ -29,6 +29,7 @@ interface Props {
 
   filterInfo: string;
   disabled: boolean;
+  hideBookPicker?: boolean;
 }
 
 /** 「作品与章节」面板：选作品、选目录、两个筛选开关。
@@ -47,32 +48,34 @@ export function WorkspacePanel(p: Props) {
         </Tooltip>
       </div>
 
-      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-        <Select
-          style={{ flex: 1, minWidth: 0 }}
-          placeholder={vocab.bookPlaceholder}
-          value={p.bookId || undefined}
-          onChange={(v) => p.onBookChange(String(v))}
-          options={p.books.map((b) => ({ label: b.name, value: b.bookId }))}
-          disabled={p.disabled}
-          showSearch
-        />
-        <Tooltip content="刷新作品列表">
-          <Button
-            size="small"
-            loading={p.booksLoading}
-            onClick={p.onRefreshBooks}
+      {!p.hideBookPicker && (
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <Select
+            style={{ flex: 1, minWidth: 0 }}
+            placeholder={vocab.bookPlaceholder}
+            value={p.bookId || undefined}
+            onChange={(v) => p.onBookChange(String(v))}
+            options={p.books.map((b) => ({ label: b.name, value: b.bookId }))}
             disabled={p.disabled}
-          >
-            ↻
-          </Button>
-        </Tooltip>
-        <Tooltip content="在浏览器里打开章节管理页">
-          <Button size="small" onClick={p.onOpenManage} disabled={p.disabled}>
-            📖
-          </Button>
-        </Tooltip>
-      </div>
+            showSearch
+          />
+          <Tooltip content="刷新作品列表">
+            <Button
+              size="small"
+              loading={p.booksLoading}
+              onClick={p.onRefreshBooks}
+              disabled={p.disabled}
+            >
+              ↻
+            </Button>
+          </Tooltip>
+          <Tooltip content="在浏览器里打开章节管理页">
+            <Button size="small" onClick={p.onOpenManage} disabled={p.disabled}>
+              📖
+            </Button>
+          </Tooltip>
+        </div>
+      )}
 
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8 }}>
         {/* 路径框必须可编辑：macOS 的「选择文件夹」对话框默认隐藏 ~/Library，

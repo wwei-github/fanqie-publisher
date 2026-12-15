@@ -124,4 +124,33 @@ export const bridge = {
   runCleanDrafts: (params: Record<string, unknown>) =>
     call<{ ok: boolean; error?: string; jobId?: number }>(
       'run_clean_drafts', params),
+
+  qidianSaveConfig: (patch: Record<string, unknown>) =>
+    call<{ ok: boolean; config?: import('./types').QidianConfig }>(
+      'qidian_save_config', patch),
+  qidianProbe: (appPath = '', port = 9223) =>
+    call<import('./types').QidianProbeReport>('qidian_probe', appPath, port),
+  qidianStartLogin: (account = '', driver = 'auto') =>
+    call<{ ok: boolean; error?: string }>('qidian_start_login', account, driver),
+  qidianFinishLogin: () =>
+    call<{ ok: boolean; error?: string }>('qidian_finish_login'),
+  qidianCancelLogin: () =>
+    call<{ ok: boolean }>('qidian_cancel_login'),
+  qidianRefreshBooks: (account = '', driver = 'auto') =>
+    call<{
+      ok: boolean;
+      error?: string;
+      sessionExpired?: boolean;
+      books?: import('./types').Book[];
+    }>('qidian_refresh_books', account, driver),
+  qidianClearCheckpoint: () =>
+    call<{ ok: boolean }>('qidian_clear_checkpoint'),
+  qidianStartRun: (params: Record<string, unknown>) =>
+    call<{ ok: boolean; error?: string; jobId?: number }>('qidian_start_run', params),
+  qidianPauseRun: () =>
+    call<{ ok: boolean; error?: string }>('qidian_pause_run'),
+  qidianResumeRun: () =>
+    call<{ ok: boolean; error?: string }>('qidian_resume_run'),
+  qidianStopRun: () =>
+    call<{ ok: boolean; error?: string }>('qidian_stop_run'),
 };
