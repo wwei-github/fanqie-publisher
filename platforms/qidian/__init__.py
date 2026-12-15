@@ -45,6 +45,12 @@ from platforms.qidian.probe import (
     probe_cdp_port,
     probe_qidian_desktop,
 )
+from platforms.qidian.runner import (
+    BatchResult,
+    ChapterJob,
+    QidianRunner,
+    reconcile_published_chapters,
+)
 from platforms.qidian.selectors import (
     ELECTRON_SELECTORS,
     WEB_SELECTORS,
@@ -63,7 +69,9 @@ from platforms.qidian.vocab import (
 )
 
 __all__ = [
+    "BatchResult",
     "CadenceModel",
+    "ChapterJob",
     "CheckpointStore",
     "ELECTRON_SELECTORS",
     "ElectronCDPDriver",
@@ -83,6 +91,7 @@ __all__ = [
     "QidianDriver",
     "QidianDriverError",
     "QidianPublishRejectedError",
+    "QidianRunner",
     "QidianSelectors",
     "QidianSubmitEvidence",
     "QidianWebDriver",
@@ -104,6 +113,7 @@ __all__ = [
     "probe_cdp_port",
     "probe_qidian_desktop",
     "qidian_auth_path",
+    "reconcile_published_chapters",
     "save_qidian_auth_atomic",
     "scan_qidian_accounts",
     "text_sha256",

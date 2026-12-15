@@ -1,0 +1,491 @@
+# -*- coding: utf-8 -*-
+"""起点全流程批量发布编排器：断点续打、段级纠偏、防休眠与两道防线对账。"""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+import re
+import threading
+
+import fanqie_upload as fu
+from platforms.qidian.checkpoint import (
+    CheckpointStore,
+    QidianCheckpoint,
+    evaluate_resume,
+    normalize_text,
+    text_sha256,
+)
+from platforms.qidian.driver_base import (
+    QidianAuthRequiredError,
+    QidianCaptchaBlockedError,
+    QidianDriver,
+    QidianDriverError,
+)
+from platforms.qidian.human_typer import HumanTyper, TypingConfig
+from platforms.qidian.power import SleepInhibitor
+
+
+@dataclass
+class ChapterJob:
+    file: str
+    chapter_num: str | None
+    title: str
+    body: str
+    schedule_dt: str = ""
+
+
+@dataclass
+class BatchResult:
+    ok: bool
+    status: str
+    success: int
+    failed: int
+    skipped: int
+    total: int
+    fail_list: list = field(default_factory=list)
+    fail_hint: str = ""
+    reconcile_missing: list = field(default_factory=list)
+    summary: str = ""
+    driver_mode: str = "web"
+    conflict_detail: str = ""
+
+
+def _norm_title_for_match(title: str) -> str:
+    s = re.sub(r"\s+", "", (title or "").strip())
+    s = re.sub(r"^第[\d零一二三四五六七八九十百千万]+章[：:\s]*", "", s)
+    return s
+
+
+def reconcile_published_chapters(succeeded_jobs: list, online_entries: list) -> list:
+    """比对批内记成功的章节与平台真实章节列表，返回平台上找不到的章标签。"""
+    raw_titles = set()
+    stripped_titles = set()
+    for ent in online_entries:
+        t = re.sub(r"\s+", "", (getattr(ent, "title", "") or "").strip())
+        if t:
+            raw_titles.add(t)
+            stripped_titles.add(_norm_title_for_match(t))
+
+    missing = []
+    for job in succeeded_jobs:
+        jt_raw = re.sub(r"\s+", "", (job.title or "").strip())
+        jt_norm = _norm_title_for_match(job.title)
+        if jt_raw in raw_titles or (jt_norm and jt_norm in stripped_titles):
+            continue
+        label = f"第{job.chapter_num}章 {job.title}" if job.chapter_num else job.title
+        missing.append(label)
+    return missing
+
+
+def _longest_common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _chapter_label(job: ChapterJob) -> str:
+    if job.chapter_num:
+        return str(job.chapter_num)
+    return job.title or job.file
+
+
+class QidianRunner:
+    """负责协调驱动、拟人打字机、断点台账、防休眠与两道发布防线。"""
+
+    def __init__(
+        self,
+        driver: QidianDriver,
+        typing_cfg: TypingConfig | None = None,
+        *,
+        checkpoint_store: CheckpointStore | None = None,
+        prevent_sleep: bool = True,
+        sleep_inhibitor_factory=None,
+        max_retries: int = 2,
+    ):
+        self.driver = driver
+        self.typing_cfg = typing_cfg or TypingConfig()
+        self.checkpoint_store = checkpoint_store or CheckpointStore()
+        self.prevent_sleep = bool(prevent_sleep)
+        self._sleep_factory = sleep_inhibitor_factory or SleepInhibitor
+        self.max_retries = max(0, int(max_retries))
+        self._paused = threading.Event()
+        self._stop_requested = threading.Event()
+
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    def request_stop(self) -> None:
+        self._stop_requested.set()
+        self._paused.clear()
+
+    async def _send_backspace_cdp(self) -> None:
+        cdp = self.driver.cdp
+        for etype in ("rawKeyDown", "keyUp"):
+            await cdp.send(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": etype,
+                    "key": "Backspace",
+                    "code": "Backspace",
+                    "windowsVirtualKeyCode": 8,
+                    "nativeVirtualKeyCode": 8,
+                },
+            )
+
+    async def _heal_body_tail(self, expected_prefix: str) -> str:
+        """读取编辑器当前正文并对比期望前缀，允许末尾小偏差局部纠偏。"""
+        actual = normalize_text(await self.driver.read_body())
+        if actual == expected_prefix:
+            return actual
+
+        k = _longest_common_prefix_len(actual, expected_prefix)
+        del_n = len(actual) - k
+        add_tail = expected_prefix[k:]
+        if del_n > 15 or len(add_tail) > 15:
+            raise QidianDriverError(
+                f"正文回读偏差过大（需回退 {del_n} 字、补齐 {len(add_tail)} 字），已中止以防发出错稿"
+            )
+
+        await self.driver.focus_body(to_end=True)
+        for _ in range(del_n):
+            await self._send_backspace_cdp()
+        if add_tail:
+            heal_cfg = TypingConfig(
+                wpm_min=self.typing_cfg.wpm_min,
+                wpm_max=self.typing_cfg.wpm_max,
+                typo_rate=0.0,
+                enable_long_pauses=False,
+                time_scale=self.typing_cfg.time_scale,
+            )
+            heal_typer = HumanTyper(self.driver.cdp, heal_cfg)
+            await heal_typer.type_text(add_tail, is_title=True)
+
+        actual2 = normalize_text(await self.driver.read_body())
+        if actual2 != expected_prefix:
+            raise QidianDriverError(
+                f"正文局部纠偏后仍不一致（实读 {len(actual2)} 字，预期 {len(expected_prefix)} 字）"
+            )
+        return actual2
+
+    async def _type_title_verified(self, title: str) -> None:
+        want = (title or "").strip()
+        if not want:
+            return
+        title_cfg = TypingConfig(
+            wpm_min=max(80, self.typing_cfg.wpm_min),
+            wpm_max=max(120, self.typing_cfg.wpm_max),
+            typo_rate=0.0,
+            enable_long_pauses=False,
+            time_scale=self.typing_cfg.time_scale,
+        )
+        for _ in range(3):
+            cur = (await self.driver.read_title()).strip()
+            if cur == want:
+                return
+            if cur:
+                await self.driver.clear_title()
+            await self.driver.focus_title()
+            typer = HumanTyper(self.driver.cdp, title_cfg)
+            await typer.type_text(want, is_title=True)
+            if (await self.driver.read_title()).strip() == want:
+                return
+        got = (await self.driver.read_title()).strip()
+        raise QidianDriverError(f"标题写入校验失败（读到 {got!r}，应为 {want!r}）")
+
+    async def _submit_chapter(self, book_id: str, volume: str, job: ChapterJob, mode: str) -> str:
+        """执行存草稿或发布（含防线 1 提交确认与重前防重检查）。"""
+        if mode == "draft":
+            return await self.driver.save_draft()
+
+        last_err = "未收到发布成功确认"
+        for attempt in range(self.max_retries + 1):
+            if attempt > 0:
+                online = await self.driver.fetch_chapter_list(book_id, volume)
+                if not reconcile_published_chapters([job], online):
+                    fu.logger.info(f"  重试前对账发现「{job.title}」已在平台落地，跳过重复提交")
+                    return ""
+
+            if mode == "schedule":
+                ev = await self.driver.schedule_publish(job.schedule_dt)
+            else:
+                ev = await self.driver.publish_now()
+
+            if ev.ok and (ev.api_confirmed or ev.state_confirmed):
+                return ev.chapter_id or ""
+            last_err = ev.message or "未收到发布接口确认或状态迁移"
+
+        raise QidianDriverError(last_err)
+
+    def _build_abort_result(
+        self,
+        *,
+        status: str,
+        success: int,
+        skipped: int,
+        total: int,
+        remaining_jobs: list,
+        first_reason: str,
+        conflict_detail: str = "",
+    ) -> BatchResult:
+        fail_list = []
+        nums = []
+        for idx, job in enumerate(remaining_jobs):
+            lbl = _chapter_label(job)
+            reason = first_reason if idx == 0 else "前置章节失败，已中止整批未处理"
+            fail_list.append((lbl, reason))
+            if job.chapter_num and str(job.chapter_num).isdigit():
+                nums.append(int(job.chapter_num))
+        fail_hint = fu.compress_chapter_nums(nums) or ""
+        return BatchResult(
+            ok=False,
+            status=status,
+            success=success,
+            failed=len(fail_list),
+            skipped=skipped,
+            total=total,
+            fail_list=fail_list,
+            fail_hint=fail_hint,
+            reconcile_missing=[],
+            summary=f"已中止！成功: {success}，失败/未处理: {len(fail_list)}（原因: {first_reason}）",
+            driver_mode=self.driver.driver_mode,
+            conflict_detail=conflict_detail,
+        )
+
+    async def run_batch(
+        self,
+        *,
+        book_id: str,
+        volume: str,
+        chapters: list,
+        mode: str = "draft",
+        resume_policy: str = "ask",
+        is_paused=None,
+        is_cancelled=None,
+        on_batch_progress=None,
+        on_typing_progress=None,
+        on_event=None,
+    ) -> BatchResult:
+        """按既定安全规则执行起点批量逐字投稿与发布对账。"""
+        self._paused.clear()
+        self._stop_requested.clear()
+
+        def _paused_now() -> bool:
+            return self._paused.is_set() or bool(is_paused and is_paused())
+
+        def _cancelled_now() -> bool:
+            return self._stop_requested.is_set() or bool(is_cancelled and is_cancelled())
+
+        def _emit(kind: str, msg: str):
+            if on_event:
+                on_event(kind, msg)
+
+        total = len(chapters)
+        success = 0
+        skipped = 0
+        succeeded_jobs = []
+
+        async with self._sleep_factory(enabled=self.prevent_sleep):
+            await self.driver.connect()
+            try:
+                if await self.driver.has_captcha():
+                    msg = "检测到安全验证码，请在客户端/浏览器窗口中人工完成后重试"
+                    _emit("warning", msg)
+                    return BatchResult(
+                        ok=False, status="auth_required", success=0, failed=0,
+                        skipped=0, total=total, summary=msg,
+                        driver_mode=self.driver.driver_mode,
+                    )
+                if not await self.driver.check_login():
+                    msg = "起点账号尚未登录或会话已失效，请先完成登录"
+                    _emit("warning", msg)
+                    return BatchResult(
+                        ok=False, status="auth_required", success=0, failed=0,
+                        skipped=0, total=total, summary=msg,
+                        driver_mode=self.driver.driver_mode,
+                    )
+
+                for idx, job in enumerate(chapters):
+                    if _cancelled_now():
+                        return BatchResult(
+                            ok=True, status="stopped", success=success, failed=0,
+                            skipped=skipped, total=total,
+                            summary=f"已停止，已完成 {success}/{total} 章",
+                            driver_mode=self.driver.driver_mode,
+                        )
+
+                    norm_body = normalize_text(job.body)
+                    body_sha = text_sha256(norm_body)
+                    cp = self.checkpoint_store.load()
+                    start_offset = 0
+                    draft_id = ""
+                    heal_failures = {"count": 0}
+
+                    try:
+                        has_cp_for_job = (
+                            cp is not None
+                            and cp.book_id == str(book_id)
+                            and cp.volume == str(volume)
+                            and cp.file == str(job.file)
+                        )
+                        if has_cp_for_job and cp is not None:
+                            opened = await self.driver.open_draft(book_id, cp.draft_id)
+                            if not opened:
+                                action, offset, reason = ("fresh", 0, "线上草稿已不存在，开新章")
+                            else:
+                                editor_body = await self.driver.read_body()
+                                action, offset, reason = evaluate_resume(
+                                    cp, book_id=book_id, volume=volume, file_name=job.file,
+                                    target_body=norm_body, editor_body=editor_body,
+                                )
+                            if action == "conflict":
+                                if resume_policy == "discard":
+                                    self.checkpoint_store.clear()
+                                    action = "fresh"
+                                elif resume_policy == "skip":
+                                    skipped += 1
+                                    continue
+                                else:
+                                    return BatchResult(
+                                        ok=False, status="conflict", success=success, failed=0,
+                                        skipped=skipped, total=total,
+                                        summary=reason, conflict_detail=reason,
+                                        driver_mode=self.driver.driver_mode,
+                                    )
+                            if action in ("resume", "complete"):
+                                start_offset = offset
+                                draft_id = cp.draft_id
+                                _emit("info", f"续打「{job.title}」: {reason}")
+
+                        if start_offset == 0 and not draft_id:
+                            await self.driver.open_new_chapter(book_id, volume)
+                            existing_body = normalize_text(await self.driver.read_body())
+                            existing_title = (await self.driver.read_title()).strip()
+                            if existing_body or existing_title:
+                                raise QidianDriverError(
+                                    "新建章节编辑器非空，拒绝直接敲字以免拼接错乱"
+                                )
+
+                        await self._type_title_verified(job.title)
+
+                        if start_offset < len(norm_body):
+                            await self.driver.focus_body(to_end=(start_offset > 0))
+                            typer = HumanTyper(self.driver.cdp, self.typing_cfg)
+
+                            async def _on_para(typed_n, expected_prefix, prog):
+                                try:
+                                    await self._heal_body_tail(expected_prefix)
+                                except QidianDriverError:
+                                    heal_failures["count"] += 1
+                                    raise
+                                cur_cp = QidianCheckpoint(
+                                    book_id=str(book_id),
+                                    volume=str(volume),
+                                    file=str(job.file),
+                                    chapter_num=job.chapter_num,
+                                    title=job.title,
+                                    draft_id=draft_id,
+                                    typed_chars=typed_n,
+                                    text_sha256=body_sha,
+                                    driver_mode=self.driver.driver_mode,
+                                    updated_at=datetime.now().isoformat(timespec="seconds"),
+                                )
+                                self.checkpoint_store.save(cur_cp)
+
+                            t_res = await typer.type_text(
+                                norm_body,
+                                start_offset=start_offset,
+                                is_title=False,
+                                is_paused=_paused_now,
+                                is_cancelled=_cancelled_now,
+                                on_progress=on_typing_progress,
+                                on_paragraph_done=_on_para,
+                            )
+
+                            if t_res.status == "stopped":
+                                saved_id = await self.driver.save_draft()
+                                actual_now = normalize_text(await self.driver.read_body())
+                                verified_len = len(actual_now) if norm_body.startswith(actual_now) else t_res.typed_chars
+                                stop_cp = QidianCheckpoint(
+                                    book_id=str(book_id),
+                                    volume=str(volume),
+                                    file=str(job.file),
+                                    chapter_num=job.chapter_num,
+                                    title=job.title,
+                                    draft_id=saved_id or draft_id,
+                                    typed_chars=verified_len,
+                                    text_sha256=body_sha,
+                                    driver_mode=self.driver.driver_mode,
+                                    updated_at=datetime.now().isoformat(timespec="seconds"),
+                                )
+                                self.checkpoint_store.save(stop_cp)
+                                return BatchResult(
+                                    ok=True, status="stopped", success=success, failed=0,
+                                    skipped=skipped, total=total,
+                                    summary=f"已停止并保存草稿（{job.title} 已完成 {verified_len}/{len(norm_body)} 字）",
+                                    driver_mode=self.driver.driver_mode,
+                                )
+
+                        # 发布前整章终检：100% 一致方允许提交
+                        final_title = (await self.driver.read_title()).strip()
+                        final_body = normalize_text(await self.driver.read_body())
+                        if final_title != (job.title or "").strip():
+                            raise QidianDriverError(
+                                f"发布前标题校验不一致（读到 {final_title!r}）"
+                            )
+                        if final_body != norm_body:
+                            raise QidianDriverError(
+                                f"发布前正文校验不一致（实读 {len(final_body)} 字，应为 {len(norm_body)} 字）"
+                            )
+
+                        await self._submit_chapter(book_id, volume, job, mode)
+                        self.checkpoint_store.clear()
+                        success += 1
+                        succeeded_jobs.append(job)
+                        if on_batch_progress:
+                            on_batch_progress(idx + 1, total)
+
+                    except (QidianCaptchaBlockedError, QidianAuthRequiredError) as e:
+                        return BatchResult(
+                            ok=False, status="auth_required", success=success, failed=0,
+                            skipped=skipped, total=total, summary=str(e),
+                            driver_mode=self.driver.driver_mode,
+                        )
+                    except Exception as e:
+                        return self._build_abort_result(
+                            status="aborted",
+                            success=success,
+                            skipped=skipped,
+                            total=total,
+                            remaining_jobs=chapters[idx:],
+                            first_reason=str(e),
+                        )
+
+                reconcile_missing = []
+                if mode in ("publish", "schedule") and success > 0:
+                    online = await self.driver.fetch_chapter_list(book_id, volume)
+                    reconcile_missing = reconcile_published_chapters(succeeded_jobs, online)
+                    if reconcile_missing:
+                        fu.logger.warning(
+                            f"⚠ 批末对账发现 {len(reconcile_missing)} 章在平台列表未找到: {reconcile_missing}"
+                        )
+
+                summary = f"完成！成功 {success}/{total} 章"
+                if reconcile_missing:
+                    summary += f"（⚠ 对账缺失 {len(reconcile_missing)} 章）"
+                return BatchResult(
+                    ok=(not reconcile_missing),
+                    status="completed",
+                    success=success,
+                    failed=0,
+                    skipped=skipped,
+                    total=total,
+                    reconcile_missing=reconcile_missing,
+                    summary=summary,
+                    driver_mode=self.driver.driver_mode,
+                )
+            finally:
+                await self.driver.close()
