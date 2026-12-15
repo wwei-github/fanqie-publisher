@@ -8,6 +8,27 @@ from platforms.qidian.checkpoint import (
     normalize_text,
     text_sha256,
 )
+from platforms.qidian.driver_base import (
+    PlaywrightQidianDriverBase,
+    QidianAuthRequiredError,
+    QidianBook,
+    QidianCaptchaBlockedError,
+    QidianChapterEntry,
+    QidianDriver,
+    QidianDriverError,
+    QidianPublishRejectedError,
+    QidianSubmitEvidence,
+)
+from platforms.qidian.driver_electron import (
+    ElectronCDPDriver,
+    create_qidian_driver,
+)
+from platforms.qidian.driver_web import (
+    QidianWebDriver,
+    qidian_auth_path,
+    save_qidian_auth_atomic,
+    scan_qidian_accounts,
+)
 from platforms.qidian.human_typer import (
     CadenceModel,
     HumanTyper,
@@ -24,6 +45,13 @@ from platforms.qidian.probe import (
     probe_cdp_port,
     probe_qidian_desktop,
 )
+from platforms.qidian.selectors import (
+    ELECTRON_SELECTORS,
+    WEB_SELECTORS,
+    QidianSelectors,
+    interpret_qidian_api_response,
+    load_selectors,
+)
 from platforms.qidian.vocab import (
     QIDIAN_AUTH_FILE_PREFIX,
     QIDIAN_CHECKPOINT_FILE_NAME,
@@ -37,26 +65,46 @@ from platforms.qidian.vocab import (
 __all__ = [
     "CadenceModel",
     "CheckpointStore",
+    "ELECTRON_SELECTORS",
+    "ElectronCDPDriver",
     "HumanTyper",
+    "PlaywrightQidianDriverBase",
     "QIDIAN_AUTH_FILE_PREFIX",
     "QIDIAN_CHECKPOINT_FILE_NAME",
     "QIDIAN_DEFAULT_CONFIG",
     "QIDIAN_MODE_SPEC",
     "QIDIAN_VOCAB",
     "QIDIAN_WEB_URL",
+    "QidianAuthRequiredError",
+    "QidianBook",
+    "QidianCaptchaBlockedError",
+    "QidianChapterEntry",
     "QidianCheckpoint",
+    "QidianDriver",
+    "QidianDriverError",
+    "QidianPublishRejectedError",
+    "QidianSelectors",
+    "QidianSubmitEvidence",
+    "QidianWebDriver",
     "SleepInhibitor",
     "TypingConfig",
     "TypingProgress",
     "TypingResult",
+    "WEB_SELECTORS",
     "char_to_pinyin",
+    "create_qidian_driver",
     "evaluate_resume",
     "find_qidian_app_candidates",
     "format_probe_report",
+    "interpret_qidian_api_response",
     "is_cjk",
+    "load_selectors",
     "normalize_qidian_config",
     "normalize_text",
     "probe_cdp_port",
     "probe_qidian_desktop",
+    "qidian_auth_path",
+    "save_qidian_auth_atomic",
+    "scan_qidian_accounts",
     "text_sha256",
 ]
