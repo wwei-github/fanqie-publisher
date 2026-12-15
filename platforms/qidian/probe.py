@@ -44,7 +44,11 @@ def find_qidian_app_candidates(
 
     if custom_path:
         cp = Path(custom_path).expanduser()
-        if cp.exists():
+        try:
+            exists = cp.exists()
+        except OSError:
+            return candidates
+        if exists:
             if plat == "darwin" and cp.is_dir() and cp.suffix == ".app":
                 exe = _resolve_macos_bundle_exe(cp)
                 if exe is not None:
@@ -59,14 +63,16 @@ def find_qidian_app_candidates(
             Path.home() / "Applications",
         ]
         for root in roots:
-            if not root.is_dir():
-                continue
             try:
-                children = sorted(root.iterdir())
+                is_dir = root.is_dir()
+                children = sorted(root.iterdir()) if is_dir else []
             except OSError:
                 continue
             for item in children:
-                if item.suffix.lower() != ".app" or not item.is_dir():
+                try:
+                    if item.suffix.lower() != ".app" or not item.is_dir():
+                        continue
+                except OSError:
                     continue
                 low = item.name.lower()
                 if any(kw in low for kw in _APP_KEYWORDS):
