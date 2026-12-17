@@ -2,10 +2,16 @@
 """起点「作家助手」CLI 子命令集与章节装载工具。"""
 
 import asyncio
+import json
 from pathlib import Path
 
 import fanqie_upload as fu
+from platforms.qidian.driver_base import (
+    QidianAuthRequiredError,
+    QidianCaptchaBlockedError,
+)
 from platforms.qidian.driver_electron import create_qidian_driver
+from platforms.qidian.driver_web import qidian_auth_path
 from platforms.qidian.human_typer import TypingConfig
 from platforms.qidian.probe import cmd_probe, probe_qidian_desktop
 from platforms.qidian.runner import ChapterJob, QidianRunner
@@ -104,6 +110,23 @@ def attach_qidian_schedule(
     return jobs
 
 
+def _resolve_qidian_account(args) -> str:
+    acc = (getattr(args, "account", "") or "").strip()
+    if acc:
+        return acc
+    if fu.GUI_STATE_FILE.exists():
+        try:
+            data = json.loads(fu.GUI_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                saved = str(data.get("qidian_account") or "").strip()
+                if saved and qidian_auth_path(saved).exists():
+                    fu.logger.info(f"使用已保存起点账号: {saved}")
+                    return saved
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return ""
+
+
 async def _resolve_qidian_driver(args, *, force_headed: bool = False):
     raw_cfg = fu.load_config()
     qcfg = normalize_qidian_config(raw_cfg.get("qidian"))
@@ -127,7 +150,7 @@ async def _resolve_qidian_driver(args, *, force_headed: bool = False):
         )
         fu.logger.info(f"起点驱动探测结论: {probe_report.get('recommended_driver')} ({probe_report.get('reason')})")
 
-    account = getattr(args, "account", "") or ""
+    account = _resolve_qidian_account(args)
     return qcfg, create_qidian_driver(qcfg, account=account, probe_report=probe_report)
 
 
@@ -156,15 +179,17 @@ async def cmd_books(args) -> int:
     _qcfg, driver = await _resolve_qidian_driver(args)
     await driver.connect()
     try:
-        if not await driver.check_login() or await driver.has_captcha():
-            print("起点未登录或需要安全验证，请先运行: python fanqie_upload.py qidian login")
+        try:
+            books = await driver.list_books()
+        except (QidianAuthRequiredError, QidianCaptchaBlockedError) as e:
+            print(f"{e}，请先运行: python fanqie_upload.py qidian login")
             return 1
-        books = await driver.list_books()
         if not books:
             print("未读取到作品列表（如刚登录请重试或手动确认作品管理页）。")
             return 0
         for b in books:
-            print(f"- {b.name}  (book_id={b.book_id})")
+            st = f"  [{b.status}]" if b.status else ""
+            print(f"- {b.name}  (book_id={b.book_id}){st}")
         return 0
     finally:
         await driver.close()

@@ -318,7 +318,9 @@ class Api:
         self._login_cancel = False
         self._qidian_runner = None
         self._qidian_login_wait: threading.Event | None = None
+        self._qidian_login_done: threading.Event | None = None
         self._qidian_login_cancel = False
+        self._qidian_probe_cache: dict | None = None
         LogBridge(self.bus).attach()
         self._patch_alert()
 
@@ -1621,7 +1623,30 @@ class Api:
                 timeout_s=5.0,
             )
 
-        return _jsonable(_call_async(self, _go()))
+        res = _jsonable(_call_async(self, _go()))
+        self._qidian_probe_cache = res
+        return res
+
+    async def _resolve_qidian_probe(self, qcfg: dict):
+        if qcfg.get("driver") != "auto":
+            return None
+        if self._qidian_probe_cache is not None:
+            return self._qidian_probe_cache
+        rep = await qd.probe_qidian_desktop(
+            app_path=qcfg["app_path"], port=qcfg["cdp_port"], timeout_s=4.0
+        )
+        self._qidian_probe_cache = rep
+        return rep
+
+    def _effective_qidian_account(self, account: str = "") -> str:
+        acc = (account or "").strip()
+        if acc:
+            return acc
+        st = _read_json_file(fu.GUI_STATE_FILE)
+        saved = str(st.get("qidian_account") or "").strip()
+        if saved and qd.qidian_auth_path(saved).exists():
+            return saved
+        return ""
 
     def qidian_clear_checkpoint(self):
         """清空起点断点台账 .qidian_checkpoint.json。"""
@@ -1633,7 +1658,9 @@ class Api:
         if self._qidian_login_wait is not None:
             return {"ok": False, "error": "起点登录窗口已打开"}
         ev = threading.Event()
+        done_ev = threading.Event()
         self._qidian_login_wait = ev
+        self._qidian_login_done = done_ev
         self._qidian_login_cancel = False
 
         async def _login_flow():
@@ -1641,11 +1668,7 @@ class Api:
             qcfg = qd.normalize_qidian_config(cfg.get("qidian"))
             qcfg["driver"] = driver or qcfg["driver"]
             qcfg["headless"] = False
-            probe_rep = None
-            if qcfg["driver"] == "auto":
-                probe_rep = await qd.probe_qidian_desktop(
-                    app_path=qcfg["app_path"], port=qcfg["cdp_port"], timeout_s=4.0
-                )
+            probe_rep = await self._resolve_qidian_probe(qcfg)
             drv = qd.create_qidian_driver(qcfg, account=account or "", probe_report=probe_rep)
             await drv.connect()
             try:
@@ -1653,13 +1676,15 @@ class Api:
                     await asyncio.sleep(0.2)
                 if not self._qidian_login_cancel and hasattr(drv, "save_auth"):
                     await drv.save_auth()
-                    if account:
-                        st = _read_json_file(fu.GUI_STATE_FILE)
-                        st["qidian_account"] = account
-                        _atomic_write_json(fu.GUI_STATE_FILE, st)
+                    st = _read_json_file(fu.GUI_STATE_FILE)
+                    st["qidian_account"] = (account or "").strip()
+                    _atomic_write_json(fu.GUI_STATE_FILE, st)
             finally:
-                await drv.close()
-                self._qidian_login_wait = None
+                try:
+                    await drv.close()
+                finally:
+                    self._qidian_login_wait = None
+                    done_ev.set()
 
         self._submit(_login_flow())
         return {"ok": True}
@@ -1667,7 +1692,10 @@ class Api:
     def qidian_finish_login(self):
         if self._qidian_login_wait is None:
             return {"ok": False, "error": "当前没有进行中的起点登录"}
+        done_ev = self._qidian_login_done
         self._qidian_login_wait.set()
+        if done_ev is not None:
+            done_ev.wait(timeout=6.0)
         return {"ok": True}
 
     def qidian_cancel_login(self):
@@ -1678,31 +1706,39 @@ class Api:
 
     def qidian_refresh_books(self, account: str = "", driver: str = "auto"):
         """拉取起点账号作品列表。"""
+        eff_account = self._effective_qidian_account(account)
+
         async def _go():
             cfg = fu.load_config()
             qcfg = qd.normalize_qidian_config(cfg.get("qidian"))
             if driver:
                 qcfg["driver"] = driver
-            probe_rep = None
-            if qcfg["driver"] == "auto":
-                probe_rep = await qd.probe_qidian_desktop(
-                    app_path=qcfg["app_path"], port=qcfg["cdp_port"], timeout_s=4.0
-                )
-            drv = qd.create_qidian_driver(qcfg, account=account or "", probe_report=probe_rep)
+            probe_rep = await self._resolve_qidian_probe(qcfg)
+            # 拉取作品列表走静默后台，避免每次刷新闪出一个浏览器窗口
+            if qcfg["driver"] == "web" or (
+                qcfg["driver"] == "auto" and not (probe_rep and probe_rep.get("cdp_ok"))
+            ):
+                qcfg["headless"] = True
+            drv = qd.create_qidian_driver(qcfg, account=eff_account, probe_report=probe_rep)
             await drv.connect()
             try:
-                if await drv.has_captcha() or not await drv.check_login():
-                    return {"ok": False, "sessionExpired": True, "error": "起点登录状态已失效，请重新登录"}
                 books = await drv.list_books()
                 if hasattr(drv, "save_auth"):
                     await drv.save_auth()
                 return {
                     "ok": True,
                     "books": [
-                        {"bookId": b.book_id, "name": b.name, "volumes": list(b.volumes)}
+                        {
+                            "bookId": b.book_id,
+                            "name": b.name,
+                            "status": b.status,
+                            "volumes": list(b.volumes),
+                        }
                         for b in books
                     ],
                 }
+            except (qd.QidianAuthRequiredError, qd.QidianCaptchaBlockedError) as e:
+                return {"ok": False, "sessionExpired": True, "error": str(e)}
             finally:
                 await drv.close()
 
@@ -1789,15 +1825,12 @@ class Api:
             if params.get("qidianConfig"):
                 qcfg = qd.normalize_qidian_config({**qcfg, **params["qidianConfig"]})
 
-            probe_rep = None
-            if qcfg["driver"] == "auto":
-                probe_rep = await qd.probe_qidian_desktop(
-                    app_path=qcfg["app_path"], port=qcfg["cdp_port"], timeout_s=4.0
-                )
+            probe_rep = await self._resolve_qidian_probe(qcfg)
+            eff_account = self._effective_qidian_account(str(params.get("account") or ""))
 
             driver = qd.create_qidian_driver(
                 qcfg,
-                account=str(params.get("account") or ""),
+                account=eff_account,
                 probe_report=probe_rep,
             )
             typing_cfg = qd.TypingConfig(

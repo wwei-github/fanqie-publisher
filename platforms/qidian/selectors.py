@@ -10,7 +10,8 @@ from platforms.qidian.vocab import QIDIAN_WEB_URL
 
 @dataclass(frozen=True)
 class QidianSelectors:
-    home_url: str = QIDIAN_WEB_URL
+    # 2026-12-17 write.qq.com 实测确认：直接进作品管理页，未登录会自动跳 /portal/login
+    home_url: str = "https://write.qq.com/portal/dashboard/books"
     login_url_patterns: tuple = ("passport", "login", "aq.qq.com", "ptlogin")
     login_dom_indicators: tuple = (
         ".login-box",
@@ -25,28 +26,45 @@ class QidianSelectors:
         ".geetest_widget",
         ".tc-captcha",
     )
-    book_list_url: str = "https://write.qq.com/portal/bookManage"
+    # 2026-12-17 write.qq.com 实测确认：作品管理页为 /portal/dashboard/books，卡片为 li.g-prodution-item[data-cbid]
+    book_list_url: str = "https://write.qq.com/portal/dashboard/books"
     book_card_selectors: tuple = (
+        "li.g-prodution-item[data-cbid]",
+        "li[data-cbid]",
         ".book-item",
         ".novel-item",
         "[data-book-id]",
         ".works-list .works-item",
     )
-    new_chapter_btn_texts: tuple = ("写新章节", "新建章节", "新增章节", "+ 新建章节")
+    new_chapter_url_tpl: str = "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}/addType/1.html"
+    draft_list_url_tpl: str = "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}"
+    volume_chapters_api_tpl: str = "https://write.qq.com/ccauthorweb/Chapter/getVolumeChapters/CBID/{book_id}?showVolumeNumber=-1"
+    new_chapter_btn_texts: tuple = ("写新章节", "去写作", "新建章节", "新增章节", "+ 新建章节")
     volume_selectors: tuple = (
+        ".volume-list",
         ".volume-select",
         ".volume-list .volume-item",
         "[data-volume-id]",
         ".chapter-volume-select",
     )
     title_inputs: tuple = (
+        "#inputTitle",
+        "input[placeholder*='请输入章节号与章节名']",
         "input[placeholder*='章节名']",
         "input[placeholder*='标题']",
         "textarea[placeholder*='标题']",
         ".chapter-title input",
         "[data-testid='chapter-title']",
     )
+    # 2026-12-17 实测确认：write.qq.com 正文编辑器在 iframe#mce_0_ifr 的 body#tinymce 内
+    body_iframe_names: tuple = ("mce_0_ifr",)
+    body_iframe_selectors: tuple = (
+        "iframe#mce_0_ifr",
+        ".chapter-content iframe",
+        "iframe[id$='_ifr']",
+    )
     body_editors: tuple = (
+        "body#tinymce[contenteditable='true']",
         ".ProseMirror",
         "[contenteditable='true'][role='textbox']",
         ".ql-editor",
@@ -55,12 +73,13 @@ class QidianSelectors:
         "[contenteditable='true']",
     )
     word_count_selectors: tuple = (
+        ".tab-coll-txt span",
         ".word-count",
         ".chapter-word-count",
         "[class*='wordCount']",
         "[class*='word-count']",
     )
-    save_draft_texts: tuple = ("存草稿", "保存草稿", "保存")
+    save_draft_texts: tuple = ("保存", "存草稿", "保存草稿")
     publish_btn_texts: tuple = ("发布", "立即发布", "发表")
     schedule_btn_texts: tuple = ("定时发布", "设置定时")
     confirm_submit_texts: tuple = ("确认发布", "确认提交", "确定发布", "确定")
@@ -72,13 +91,18 @@ class QidianSelectors:
         "[role='alert']",
     )
     publish_api_patterns: tuple = (
+        "ccauthorweb/Chapter/",
+        "ccauthorweb/chapter/",
         "chapter/publish",
         "chapter/save",
         "addChapter",
+        "saveChapter",
         "publishChapter",
         "saveDraft",
     )
     chapter_list_api_patterns: tuple = (
+        "getVolumeChapters",
+        "getDraftChapters",
         "chapter/list",
         "chapterList",
         "getChapterList",
@@ -97,7 +121,7 @@ class QidianSelectors:
 
 WEB_SELECTORS = QidianSelectors()
 ELECTRON_SELECTORS = QidianSelectors(
-    home_url="https://write.qq.com/",
+    home_url=QIDIAN_WEB_URL,
 )
 
 
@@ -135,8 +159,15 @@ def load_selectors(mode: str = "web", override_path: Path | None = None) -> Qidi
     return QidianSelectors(**kwargs)
 
 
+_OK_INT_CODES = (0, 2000, 1000000)
+
+
 def interpret_qidian_api_response(status: int, payload: dict | None) -> tuple[str, str]:
-    """判定起点提交/保存接口响应，返回 ('ok'|'fail'|'unknown', detail)。"""
+    """判定起点提交/保存接口响应，返回 ('ok'|'fail'|'unknown', detail)。
+
+    2026-12-17 实测 write.qq.com 接口：ccauthorweb 返回 returnCode=2000 或 1000000
+    均表示成功（而非仅 0）。
+    """
     if status < 200 or status >= 400:
         return ("fail", f"HTTP {status}")
     if not isinstance(payload, dict):
@@ -148,10 +179,11 @@ def interpret_qidian_api_response(status: int, payload: dict | None) -> tuple[st
         val = payload[key]
         if isinstance(val, bool):
             continue
-        if val == 0 or str(val).strip() == "0":
+        val_str = str(val).strip()
+        if val in _OK_INT_CODES or val_str in ("0", "2000", "1000000"):
             return ("ok", "")
         reason = ""
-        for msg_key in ("msg", "message", "returnMsg", "info", "errMsg"):
+        for msg_key in ("returnMsg", "msg", "message", "info", "errMsg"):
             mv = payload.get(msg_key)
             if isinstance(mv, str) and mv.strip():
                 reason = mv.strip()

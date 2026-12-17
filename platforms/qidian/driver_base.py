@@ -4,6 +4,7 @@
 from abc import ABC, abstractmethod
 import asyncio
 from dataclasses import dataclass, field
+import json
 import re
 import time
 
@@ -56,6 +57,105 @@ class QidianSubmitEvidence:
     draft_id: str = ""
     chapter_id: str = ""
     message: str = ""
+
+
+def clean_tinymce_body(raw: str) -> str:
+    """规范化 TinyMCE 正文文本：空编辑器单换行折叠为空串，保留真实多行内容。"""
+    s = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("\u200b", "").replace("\ufeff", "")
+    if not s.strip():
+        return ""
+    if s.endswith("\n"):
+        s = s[:-1]
+    return s
+
+
+def parse_qidian_book_items(raw_items: list) -> list:
+    """解析 write.qq.com 作品卡片列表（按 book_id 去重）。"""
+    out = []
+    seen = set()
+    for it in raw_items or []:
+        if not isinstance(it, dict):
+            continue
+        cbid = str(it.get("cbid") or it.get("book_id") or "").strip()
+        meta = {}
+        raw_meta = it.get("data_item") or ""
+        if isinstance(raw_meta, dict):
+            meta = raw_meta
+        elif isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (ValueError, json.JSONDecodeError):
+                meta = {}
+        if not cbid:
+            cbid = str(meta.get("CBID") or meta.get("cbid") or "").strip()
+        title = str(
+            meta.get("title")
+            or meta.get("booktitle")
+            or meta.get("bookTitle")
+            or meta.get("novelname")
+            or it.get("fallback_title")
+            or it.get("name")
+            or ""
+        ).strip()
+        status = str(meta.get("statusName") or it.get("status") or "").strip()
+        key = cbid or title
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(QidianBook(book_id=cbid, name=title or cbid, status=status))
+    return out
+
+
+def _strip_vol_prefix(name: str) -> str:
+    return re.sub(r"^第[\d零一二三四五六七八九十百千万]+卷[：:\s]*", "", (name or "").strip()).strip()
+
+
+def parse_qidian_volume_chapters(payload: dict, volume_name: str = "") -> tuple:
+    """解析 getVolumeChapters 接口 JSON，返回 (volumes: list[str], chapters: list[QidianChapterEntry])。"""
+    if not isinstance(payload, dict):
+        return [], []
+    res = payload.get("result")
+    if not isinstance(res, dict):
+        return [], []
+    raw_vols = res.get("volumes")
+    if not isinstance(raw_vols, list):
+        return [], []
+
+    want_raw = (volume_name or "").strip()
+    want_norm = _strip_vol_prefix(want_raw)
+    volumes = []
+    entries = []
+
+    for v in raw_vols:
+        if not isinstance(v, dict):
+            continue
+        show_t = str(v.get("showtitle") or v.get("volumename") or "").strip()
+        vol_n = str(v.get("volumename") or show_t).strip()
+        if show_t and show_t not in volumes:
+            volumes.append(show_t)
+        if want_raw:
+            if want_raw != show_t and want_raw != vol_n and want_norm != _strip_vol_prefix(vol_n):
+                continue
+        for ch in v.get("chapters") or []:
+            if not isinstance(ch, dict):
+                continue
+            cid = str(ch.get("chapterid") or ch.get("ccid") or ch.get("id") or "")
+            ctitle = str(ch.get("chaptertitle") or ch.get("title") or "").strip()
+            if not ctitle:
+                continue
+            entries.append(
+                QidianChapterEntry(
+                    chapter_id=cid,
+                    title=ctitle,
+                    volume=show_t or vol_n,
+                    status=str(ch.get("status") or ""),
+                    publish_time=str(ch.get("publishtime") or ""),
+                )
+            )
+    return volumes, entries
 
 
 class QidianDriver(ABC):
@@ -234,7 +334,30 @@ class PlaywrightQidianDriverBase(QidianDriver):
         if any(pat in cur_url for pat in self.selectors.login_url_patterns):
             return False
         loc = await self._first_visible(self.selectors.login_dom_indicators, timeout_ms=400)
-        return loc is None
+        if loc is not None:
+            return False
+        # 2026-12-17 实测：访问 write.qq.com 根路径未登录时不跳转且无 .login-box，
+        # 必须以同源接口 getMajiaInfo 或明确的已登录路由作为真判据。
+        if "write.qq.com" in cur_url and "/portal/dashboard" not in cur_url and "/portal/booknovels" not in cur_url:
+            try:
+                logged = await page.evaluate(
+                    """async () => {
+                        try {
+                            const r = await fetch('/ccauthorweb/majia/getMajiaInfo', { credentials: 'include' });
+                            if (!r.ok) return false;
+                            const j = await r.json();
+                            return (j && (j.returnCode === 2000 || j.code === '2000')
+                                && j.result && Array.isArray(j.result.majiaList)
+                                && j.result.majiaList.length > 0);
+                        } catch (e) {
+                            return false;
+                        }
+                    }"""
+                )
+                return bool(logged)
+            except Exception:
+                return False
+        return True
 
     async def wait_for_manual_auth(self, timeout_s: float = 300.0) -> bool:
         deadline = time.monotonic() + max(5.0, float(timeout_s))
@@ -249,35 +372,93 @@ class PlaywrightQidianDriverBase(QidianDriver):
         page = self._page
         if page is None:
             return []
-        try:
-            await page.goto(self.selectors.book_list_url, wait_until="domcontentloaded")
-            await asyncio.sleep(0.8)
-        except Exception:
-            pass
+        await page.goto(self.selectors.book_list_url, wait_until="domcontentloaded")
+        # 等待重定向或作品列表异步渲染完成（最多 6 秒）
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            cur = (page.url or "").lower()
+            if any(pat in cur for pat in self.selectors.login_url_patterns):
+                raise QidianAuthRequiredError("起点登录状态已失效，请重新登录")
+            if await self.has_captcha():
+                raise QidianCaptchaBlockedError("检测到安全验证码，请人工完成后再重试")
+            cnt = await page.evaluate(
+                """(sels) => {
+                    for (const s of sels) {
+                        const n = document.querySelectorAll(s).length;
+                        if (n > 0) return n;
+                    }
+                    return document.querySelectorAll('a[href*="/CBID/"]').length;
+                }""",
+                list(self.selectors.book_card_selectors),
+            )
+            if cnt and cnt > 0:
+                break
+            await asyncio.sleep(0.25)
+
+        if not await self.check_login():
+            raise QidianAuthRequiredError("起点登录状态已失效，请重新登录")
+
         raw = await page.evaluate(
             """(sels) => {
-                const out = [];
+                const items = [];
+                const lis = document.querySelectorAll('li[data-cbid]');
+                for (const li of lis) {
+                    const cbid = li.getAttribute('data-cbid') || '';
+                    const dataItem = li.getAttribute('data-item') || '';
+                    const lines = (li.innerText || '').split('\\n').map(x => x.trim()).filter(Boolean);
+                    const fallback = lines.length >= 2 ? lines[1] : (lines[0] || '');
+                    items.push({ cbid: cbid, data_item: dataItem, fallback_title: fallback });
+                }
+                if (items.length) return items;
+
                 for (const sel of sels) {
                     const cards = document.querySelectorAll(sel);
                     if (!cards.length) continue;
                     for (const el of cards) {
-                        const bid = el.getAttribute('data-book-id')
+                        const bid = el.getAttribute('data-cbid')
+                            || el.getAttribute('data-book-id')
                             || el.getAttribute('data-bid')
                             || (el.querySelector('a[href]')?.getAttribute('href') || '').match(/(\\d{5,})/)?.[1]
                             || '';
                         const nameEl = el.querySelector('h3, h4, .book-name, .novel-name, .title, a');
                         const name = (nameEl ? nameEl.textContent : el.textContent || '').trim().split('\\n')[0].trim();
-                        if (bid || name) out.push({ book_id: bid, name: name });
+                        if (bid || name) items.push({ cbid: bid, data_item: el.getAttribute('data-item') || '', fallback_title: name });
                     }
-                    if (out.length) break;
+                    if (items.length) return items;
                 }
-                return out;
+
+                for (const a of document.querySelectorAll('a[href*="/CBID/"]')) {
+                    const m = (a.getAttribute('href') || '').match(/CBID\\/(\\d+)/);
+                    if (m) items.push({ cbid: m[1], data_item: '', fallback_title: (a.innerText || '').trim() });
+                }
+                return items;
             }""",
             list(self.selectors.book_card_selectors),
         )
-        return [QidianBook(book_id=str(it.get("book_id") or ""), name=str(it.get("name") or "")) for it in (raw or [])]
+        return parse_qidian_book_items(raw or [])
+
+    async def _fetch_volume_chapters_api(self, book_id: str, volume_name: str = "") -> tuple:
+        page = self._page
+        if page is None or not book_id:
+            return [], []
+        api_url = self.selectors.volume_chapters_api_tpl.format(book_id=book_id)
+        try:
+            payload = await page.evaluate(
+                """async (u) => {
+                    const r = await fetch(u, { credentials: 'include' });
+                    if (!r.ok) return null;
+                    return await r.json();
+                }""",
+                api_url,
+            )
+        except Exception:
+            payload = None
+        return parse_qidian_volume_chapters(payload, volume_name=volume_name)
 
     async def list_volumes(self, book_id: str) -> list:
+        vols, _chs = await self._fetch_volume_chapters_api(book_id)
+        if vols:
+            return vols
         page = self._page
         if page is None:
             return []
@@ -297,19 +478,62 @@ class PlaywrightQidianDriverBase(QidianDriver):
         )
         return list(raw or [])
 
+    async def _get_body_frame(self):
+        """查找 TinyMCE 正文 iframe（2026-12-17 实测为 name='mce_0_ifr'）。"""
+        page = self._page
+        if page is None:
+            return None
+        for fname in self.selectors.body_iframe_names:
+            fr = page.frame(name=fname)
+            if fr is not None:
+                return fr
+        for fr in page.frames:
+            if fr == page.main_frame:
+                continue
+            try:
+                has_tiny = await fr.evaluate(
+                    "() => Boolean(document.querySelector('body#tinymce[contenteditable=\"true\"]'))"
+                )
+                if has_tiny:
+                    return fr
+            except Exception:
+                continue
+        return None
+
     async def open_new_chapter(self, book_id: str, volume_name: str = "") -> None:
+        if self._page is None:
+            raise QidianDriverError("浏览器页面未连接")
+        if book_id:
+            target = self.selectors.new_chapter_url_tpl.format(book_id=book_id)
+            await self._page.goto(target, wait_until="domcontentloaded")
+            await asyncio.sleep(0.8)
         if await self.has_captcha():
             raise QidianCaptchaBlockedError("检测到安全验证码，请人工完成后再继续")
         if not await self.check_login():
             raise QidianAuthRequiredError("起点登录状态已失效，请重新登录")
+
+        deadline = time.monotonic() + 10.0
+        ready = False
+        while time.monotonic() < deadline:
+            t_loc = await self._first_visible(self.selectors.title_inputs, timeout_ms=300)
+            b_frame = await self._get_body_frame()
+            b_loc = None if b_frame is not None else await self._first_visible(self.selectors.body_editors, timeout_ms=300)
+            if t_loc is not None and (b_frame is not None or b_loc is not None):
+                ready = True
+                break
+            await asyncio.sleep(0.25)
+
+        if not ready:
+            clicked = await self._click_button_by_texts(self.selectors.new_chapter_btn_texts)
+            if clicked:
+                b_frame = await self._get_body_frame()
+                b_loc = None if b_frame is not None else await self._first_visible(self.selectors.body_editors, timeout_ms=6000)
+                ready = b_frame is not None or b_loc is not None
+        if not ready:
+            raise QidianDriverError("未能定位起点章节编辑器（标题框或正文区未就绪）")
+
         if volume_name:
             await self._select_volume_if_present(volume_name)
-        clicked = await self._click_button_by_texts(self.selectors.new_chapter_btn_texts)
-        if not clicked:
-            raise QidianDriverError("未能定位起点「新建章节」按钮，请确认页面停留在作品管理页")
-        body_loc = await self._first_visible(self.selectors.body_editors, timeout_ms=8000)
-        if body_loc is None:
-            raise QidianDriverError("点击新建章节后未检测到编辑器正文区")
 
     async def _select_volume_if_present(self, volume_name: str) -> None:
         page = self._page
@@ -344,6 +568,31 @@ class PlaywrightQidianDriverBase(QidianDriver):
         await loc.click()
 
     async def focus_body(self, to_end: bool = True) -> None:
+        fr = await self._get_body_frame()
+        if fr is not None:
+            try:
+                if_loc = await self._first_visible(self.selectors.body_iframe_selectors, timeout_ms=2000)
+                if if_loc is not None:
+                    await if_loc.click()
+            except Exception:
+                pass
+            await fr.evaluate(
+                """(toEnd) => {
+                    const el = document.querySelector('body#tinymce[contenteditable="true"]') || document.body;
+                    if (!el) return;
+                    el.focus();
+                    if (!toEnd) return;
+                    const selObj = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    range.collapse(false);
+                    selObj.removeAllRanges();
+                    selObj.addRange(range);
+                }""",
+                bool(to_end),
+            )
+            return
+
         loc = await self._first_visible(self.selectors.body_editors, timeout_ms=3000)
         if loc is None:
             raise QidianDriverError("未找到章节正文编辑区")
@@ -391,6 +640,15 @@ class PlaywrightQidianDriverBase(QidianDriver):
         return str(val or "")
 
     async def read_body(self) -> str:
+        fr = await self._get_body_frame()
+        if fr is not None:
+            try:
+                raw = await fr.evaluate(
+                    "() => { const el = document.querySelector('body#tinymce') || document.body; return el ? (el.innerText || el.textContent || '') : ''; }"
+                )
+                return clean_tinymce_body(str(raw or ""))
+            except Exception:
+                pass
         if self._page is None:
             return ""
         val = await self._page.evaluate(
@@ -405,7 +663,7 @@ class PlaywrightQidianDriverBase(QidianDriver):
             }""",
             list(self.selectors.body_editors),
         )
-        return str(val or "")
+        return clean_tinymce_body(str(val or ""))
 
     async def read_word_count(self) -> int:
         if self._page is None:
@@ -453,6 +711,20 @@ class PlaywrightQidianDriverBase(QidianDriver):
         )
 
     async def clear_body(self) -> None:
+        fr = await self._get_body_frame()
+        if fr is not None:
+            try:
+                await fr.evaluate(
+                    """() => {
+                        const el = document.querySelector('body#tinymce') || document.body;
+                        if (!el) return;
+                        el.innerHTML = '<p><br></p>';
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                    }"""
+                )
+                return
+            except Exception:
+                pass
         if self._page is None:
             return
         await self._page.evaluate(
@@ -581,6 +853,9 @@ class PlaywrightQidianDriverBase(QidianDriver):
         return await self._submit_with_evidence(self.selectors.schedule_btn_texts)
 
     async def fetch_chapter_list(self, book_id: str, volume_name: str = "") -> list:
+        _vols, api_entries = await self._fetch_volume_chapters_api(book_id, volume_name=volume_name)
+        if api_entries:
+            return api_entries
         page = self._page
         if page is None:
             return []

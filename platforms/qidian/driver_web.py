@@ -102,6 +102,9 @@ class QidianWebDriver(PlaywrightQidianDriverBase):
     async def connect(self) -> None:
         if self._page is not None and await self.is_alive():
             return
+        local_browsers = fu.SCRIPT_DIR / ".playwright-browsers"
+        if local_browsers.is_dir():
+            os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(local_browsers))
         self._pw_ctx = fu.async_playwright()
         self._pw = await self._pw_ctx.__aenter__()
         self._browser = await self._pw.chromium.launch(headless=self.headless)

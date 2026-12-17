@@ -35,6 +35,9 @@ from platforms.qidian.driver_base import (  # noqa: E402
     QidianDriverError,
     QidianPublishRejectedError,
     QidianSubmitEvidence,
+    clean_tinymce_body,
+    parse_qidian_book_items,
+    parse_qidian_volume_chapters,
 )
 
 print("== interpret_qidian_api_response 分支验证 ==")
@@ -48,6 +51,16 @@ check("HTTP 200 非0带 returnMsg -> fail",
       interpret_qidian_api_response(200, {"returnCode": -1, "returnMsg": "请先登录"}) == ("fail", "请先登录"))
 check("HTTP 200 非0无消息 -> 默认错误码提示",
       interpret_qidian_api_response(200, {"ret": 403}) == ("fail", "接口返回错误码 403"))
+check("HTTP 200 returnCode=2000 -> ok",
+      interpret_qidian_api_response(200, {"returnCode": 2000, "returnMsg": "成功"}) == ("ok", ""))
+check("HTTP 200 returnCode=1000000 -> ok",
+      interpret_qidian_api_response(200, {"returnCode": 1000000, "returnMsg": "已发布章节列表"}) == ("ok", ""))
+check("HTTP 200 code='2000' -> ok",
+      interpret_qidian_api_response(200, {"code": "2000"}) == ("ok", ""))
+check("HTTP 200 code='1000000' -> ok",
+      interpret_qidian_api_response(200, {"code": "1000000"}) == ("ok", ""))
+check("HTTP 200 returnCode=4000 -> fail",
+      interpret_qidian_api_response(200, {"returnCode": 4000, "returnMsg": "活动已过期"}) == ("fail", "活动已过期"))
 check("布尔值 status=True 不误判为整数码",
       interpret_qidian_api_response(200, {"status": True}) == ("unknown", ""))
 check("payload 为 None -> unknown",
@@ -56,7 +69,18 @@ check("payload 为 None -> unknown",
 print("== load_selectors 默认与 JSON 覆盖 ==")
 s_web = load_selectors("web")
 s_ele = load_selectors("electron")
-check("WEB_SELECTORS 首页为 write.qq.com", s_web.home_url.startswith("https://write.qq.com"))
+check("WEB_SELECTORS 首页为 /portal/dashboard/books",
+      s_web.home_url == "https://write.qq.com/portal/dashboard/books")
+check("WEB_SELECTORS 作品列表页为 /portal/dashboard/books",
+      s_web.book_list_url == "https://write.qq.com/portal/dashboard/books")
+check("WEB_SELECTORS 新建章节页模板正确",
+      s_web.new_chapter_url_tpl == "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}/addType/1.html")
+check("WEB_SELECTORS 卷章节接口模板正确",
+      "/ccauthorweb/Chapter/getVolumeChapters/CBID/{book_id}" in s_web.volume_chapters_api_tpl)
+check("WEB_SELECTORS 包含 li[data-cbid] / mce_0_ifr / #inputTitle",
+      "li[data-cbid]" in s_web.book_card_selectors
+      and "mce_0_ifr" in s_web.body_iframe_names
+      and "#inputTitle" in s_web.title_inputs)
 check("ELECTRON_SELECTORS 与 WEB_SELECTORS 类型一致",
       isinstance(s_web, QidianSelectors) and isinstance(s_ele, QidianSelectors))
 check("WEB 与 ELECTRON 默认配置可用", s_web == WEB_SELECTORS and s_ele == ELECTRON_SELECTORS)
@@ -84,6 +108,62 @@ ev = QidianSubmitEvidence(ok=True, api_confirmed=True, state_confirmed=False, ch
 bk = QidianBook(book_id="b1", name="测试作品", volumes=["正文卷"])
 ch = QidianChapterEntry(chapter_id="c1", title="第一章", volume="正文卷", status="已发布")
 check("数据类实例字段完整", ev.api_confirmed and bk.volumes == ["正文卷"] and ch.status == "已发布")
+
+print("== 实测作品解析、分卷章节解析与 TinyMCE 文本清洗 ==")
+books_parsed = parse_qidian_book_items([
+    {
+        "cbid": "37732287304988207",
+        "data_item": '{"title":"仙路有主，我自开天","statusName":"连载中"}',
+        "fallback_title": "",
+    },
+    {
+        "cbid": "37732287304988207",
+        "data_item": '{"title":"仙路有主，我自开天","statusName":"连载中"}',
+        "fallback_title": "",
+    },
+    {
+        "cbid": "37686967004968009",
+        "data_item": "{bad json",
+        "fallback_title": "替死人讨公道，我拿遗产成圣",
+    },
+])
+check("parse_qidian_book_items 去重并支持 data_item 与兜底标题",
+      len(books_parsed) == 2
+      and books_parsed[0].book_id == "37732287304988207"
+      and books_parsed[0].name == "仙路有主，我自开天"
+      and books_parsed[0].status == "连载中"
+      and books_parsed[1].name == "替死人讨公道，我拿遗产成圣")
+
+vol_payload = {
+    "returnCode": 1000000,
+    "result": {
+        "volumes": [
+            {
+                "volumename": "青河夜雨",
+                "showtitle": "第一卷 青河夜雨",
+                "chapters": [
+                    {"chapterid": "1", "chaptertitle": "第一章 初见", "status": "1"},
+                ],
+            },
+            {
+                "volumename": "剑舟行",
+                "showtitle": "第二卷 剑舟行",
+                "chapters": [
+                    {"chapterid": "2", "chaptertitle": "第二章 剑舟", "status": "1"},
+                ],
+            },
+        ]
+    },
+}
+vols_all, chs_all = parse_qidian_volume_chapters(vol_payload)
+check("parse_qidian_volume_chapters 返回全部分卷与章节",
+      vols_all == ["第一卷 青河夜雨", "第二卷 剑舟行"] and len(chs_all) == 2)
+vols_f, chs_f = parse_qidian_volume_chapters(vol_payload, volume_name="青河夜雨")
+check("parse_qidian_volume_chapters 支持不带前缀按卷过滤",
+      len(chs_f) == 1 and chs_f[0].title == "第一章 初见")
+
+check("clean_tinymce_body 空编辑器单换行清洗为空串", clean_tinymce_body("\n") == "" and clean_tinymce_body("\r\n") == "")
+check("clean_tinymce_body 保留真实多行正文", clean_tinymce_body("第一段\n第二段\n") == "第一段\n第二段")
 
 if FAILED:
     print(f"FAILED: {FAILED}")
