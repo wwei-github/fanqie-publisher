@@ -36,6 +36,7 @@ from platforms.qidian.driver_base import (  # noqa: E402
     QidianPublishRejectedError,
     QidianSubmitEvidence,
     clean_tinymce_body,
+    extract_qidian_draft_id,
     join_editor_blocks,
     parse_qidian_book_items,
     parse_qidian_volume_chapters,
@@ -75,7 +76,10 @@ check("WEB_SELECTORS 首页为 /portal/dashboard/books",
 check("WEB_SELECTORS 作品列表页为 /portal/dashboard/books",
       s_web.book_list_url == "https://write.qq.com/portal/dashboard/books")
 check("WEB_SELECTORS 新建章节页模板正确",
-      s_web.new_chapter_url_tpl == "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}/addType/1.html")
+      s_web.new_chapter_url_tpl == "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}/addType/1.html#ccid=new")
+check("WEB_SELECTORS 包含侧栏新建章节与折叠按钮选择器",
+      "a.ne-st-item[href='#ccid=new']" in s_web.new_chapter_link_selectors
+      and ".side-coll-btn" in s_web.sidebar_toggle_selectors)
 check("WEB_SELECTORS 卷章节接口模板正确",
       "/ccauthorweb/Chapter/getVolumeChapters/CBID/{book_id}" in s_web.volume_chapters_api_tpl)
 check("WEB_SELECTORS 包含 li[data-cbid] / mce_0_ifr / #inputTitle",
@@ -175,6 +179,16 @@ check("刚按回车后两块精确 29 字且以单\\n结尾", after_enter == ch3
 check("两段正文以单\\n连接而非\\n\\n", join_editor_blocks(["第一段。", "第二段。"]) == "第一段。\n第二段。")
 check("显式空段保留空行", join_editor_blocks(["第一段。", "", "第二段。"]) == "第一段。\n\n第二段。")
 check("清洗零宽字符与CRLF", join_editor_blocks(["\ufeff第一\u200b段\r\n", ""]) == "第一段\n\n")
+
+print("== extract_qidian_draft_id 草稿 ID 提取 ==")
+check("提取 #ccid=101317819269963171",
+      extract_qidian_draft_id("https://write.qq.com/portal/booknovels/chaptertmp/CBID/37686967004968009/addType/1.html#ccid=101317819269963171") == "101317819269963171")
+check("#ccid=-1 视为新章空 ID",
+      extract_qidian_draft_id("https://write.qq.com/portal/booknovels/chaptertmp/CBID/37686967004968009/addType/1.html#ccid=-1") == "")
+check("#ccid=new 视为新章空 ID",
+      extract_qidian_draft_id("https://write.qq.com/portal/booknovels/chaptertmp/CBID/37686967004968009/addType/1.html#ccid=new") == "")
+check("提取 ?draftId=d123",
+      extract_qidian_draft_id("https://write.qq.com/draft?draftId=d123") == "d123")
 
 if FAILED:
     print(f"FAILED: {FAILED}")

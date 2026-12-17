@@ -70,6 +70,17 @@ def clean_tinymce_body(raw: str) -> str:
     return s
 
 
+def extract_qidian_draft_id(url: str) -> str:
+    """从起点编辑器 URL 中提取真实草稿 ID；#ccid=-1 / #ccid=new 表示空白新章返回空串。"""
+    u = str(url or "")
+    m_ccid = re.search(r"#ccid=([A-Za-z0-9_-]+)", u)
+    if m_ccid:
+        cid = m_ccid.group(1)
+        return "" if cid in ("-1", "new") else cid
+    m_draft = re.search(r"(?:[?&]draftId=|/draft/)([A-Za-z0-9_-]+)", u)
+    return (m_draft.group(1) if m_draft else "") or ""
+
+
 def join_editor_blocks(blocks: list) -> str:
     """按 DOM 块级节点拼接编辑器正文（单 \\n 分段，保留刚按回车后的尾 \\n）。
 
@@ -570,6 +581,41 @@ class PlaywrightQidianDriverBase(QidianDriver):
                 continue
         return None
 
+    async def _is_editor_empty(self) -> bool:
+        title = (await self.read_title()).strip()
+        body = (await self.read_body()).strip()
+        return not title and not body
+
+    async def _click_sidebar_new_chapter(self) -> bool:
+        """展开折叠侧栏并点击「新建章节」（#ccid=new），找不到时回退文字按钮。"""
+        page = self._page
+        if page is not None:
+            try:
+                is_collapsed = await page.evaluate(
+                    "() => document.querySelector('#root')?.classList.contains('sidebar-coll-on') || false"
+                )
+            except Exception:
+                is_collapsed = False
+            if is_collapsed:
+                tog = await self._first_visible(self.selectors.sidebar_toggle_selectors, timeout_ms=1000)
+                if tog is not None:
+                    try:
+                        await tog.click()
+                        await asyncio.sleep(0.4)
+                    except Exception:
+                        pass
+
+            link_loc = await self._first_visible(self.selectors.new_chapter_link_selectors, timeout_ms=1500)
+            if link_loc is not None:
+                try:
+                    await link_loc.click()
+                    await asyncio.sleep(0.6)
+                    return True
+                except Exception:
+                    pass
+
+        return await self._click_button_by_texts(self.selectors.new_chapter_btn_texts)
+
     async def open_new_chapter(self, book_id: str, volume_name: str = "") -> None:
         if self._page is None:
             raise QidianDriverError("浏览器页面未连接")
@@ -594,13 +640,29 @@ class PlaywrightQidianDriverBase(QidianDriver):
             await asyncio.sleep(0.25)
 
         if not ready:
-            clicked = await self._click_button_by_texts(self.selectors.new_chapter_btn_texts)
+            clicked = await self._click_sidebar_new_chapter()
             if clicked:
                 b_frame = await self._get_body_frame()
                 b_loc = None if b_frame is not None else await self._first_visible(self.selectors.body_editors, timeout_ms=6000)
                 ready = b_frame is not None or b_loc is not None
         if not ready:
             raise QidianDriverError("未能定位起点章节编辑器（标题框或正文区未就绪）")
+
+        # 2026-12-17 实测：草稿箱非空时 SPA 可能短暂先渲染旧草稿再响应 #ccid=new 切空；
+        # 若等待 1.5s 后仍非空，展开左侧栏点击「新建章节」主动切换到空白新章（#ccid=-1）。
+        if not await self._is_editor_empty():
+            clear_wait = time.monotonic() + 1.5
+            while time.monotonic() < clear_wait:
+                await asyncio.sleep(0.25)
+                if await self._is_editor_empty():
+                    break
+        if not await self._is_editor_empty():
+            if await self._click_sidebar_new_chapter():
+                switch_deadline = time.monotonic() + 4.0
+                while time.monotonic() < switch_deadline:
+                    if await self._is_editor_empty():
+                        break
+                    await asyncio.sleep(0.25)
 
         if volume_name:
             await self._select_volume_if_present(volume_name)
@@ -622,9 +684,37 @@ class PlaywrightQidianDriverBase(QidianDriver):
         if page is None or not draft_id:
             return False
         try:
-            loc = page.locator(f"[data-draft-id='{draft_id}'], [data-chapter-id='{draft_id}']").first
+            if book_id:
+                base = self.selectors.new_chapter_url_tpl.format(book_id=book_id).split("#", 1)[0]
+                await page.goto(f"{base}#ccid={draft_id}", wait_until="domcontentloaded")
+                await asyncio.sleep(0.8)
+                deadline = time.monotonic() + 6.0
+                partial_since = None
+                while time.monotonic() < deadline:
+                    b_frame = await self._get_body_frame()
+                    b_loc = None if b_frame is not None else await self._first_visible(self.selectors.body_editors, timeout_ms=300)
+                    if b_frame is not None or b_loc is not None:
+                        t_now = (await self.read_title()).strip()
+                        b_now = (await self.read_body()).strip()
+                        if t_now and b_now:
+                            return True
+                        if t_now or b_now:
+                            if partial_since is None:
+                                partial_since = time.monotonic()
+                            elif time.monotonic() - partial_since >= 1.0:
+                                return True
+                    await asyncio.sleep(0.25)
+
+            loc = page.locator(
+                f"li[id='{draft_id}'] a, a[href='#ccid={draft_id}'], "
+                f"[data-draft-id='{draft_id}'], [data-chapter-id='{draft_id}']"
+            ).first
             if await loc.count() > 0 and await loc.is_visible():
                 await loc.click()
+                await asyncio.sleep(0.8)
+                b_frame = await self._get_body_frame()
+                if b_frame is not None:
+                    return True
                 body_loc = await self._first_visible(self.selectors.body_editors, timeout_ms=6000)
                 return body_loc is not None
         except Exception:
@@ -879,9 +969,9 @@ class PlaywrightQidianDriverBase(QidianDriver):
             raise QidianDriverError("未能定位「保存草稿」按钮")
         await asyncio.sleep(1.0)
         url = (self._page.url or "") if self._page is not None else ""
-        m = re.search(r"draftId=(\w+)|/draft/(\w+)", url)
-        if m:
-            return m.group(1) or m.group(2) or ""
+        did = extract_qidian_draft_id(url)
+        if did:
+            return did
         return f"draft_{int(time.time())}"
 
     async def _submit_with_evidence(self, action_texts: tuple) -> QidianSubmitEvidence:

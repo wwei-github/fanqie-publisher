@@ -36,9 +36,16 @@ class QidianSelectors:
         "[data-book-id]",
         ".works-list .works-item",
     )
-    new_chapter_url_tpl: str = "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}/addType/1.html"
+    # 2026-12-17 实测确认：草稿箱非空时不带 #ccid=new 会自动载入首条旧草稿导致非空拒敲，
+    # 显式带 #ccid=new 才会切到空白新章（#ccid=-1）。
+    new_chapter_url_tpl: str = "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}/addType/1.html#ccid=new"
     draft_list_url_tpl: str = "https://write.qq.com/portal/booknovels/chaptertmp/CBID/{book_id}"
     volume_chapters_api_tpl: str = "https://write.qq.com/ccauthorweb/Chapter/getVolumeChapters/CBID/{book_id}?showVolumeNumber=-1"
+    new_chapter_link_selectors: tuple = (
+        "a.ne-st-item[href='#ccid=new']",
+        "a[href='#ccid=new']",
+    )
+    sidebar_toggle_selectors: tuple = (".side-coll-btn",)
     new_chapter_btn_texts: tuple = ("写新章节", "去写作", "新建章节", "新增章节", "+ 新建章节")
     volume_selectors: tuple = (
         ".volume-list",
