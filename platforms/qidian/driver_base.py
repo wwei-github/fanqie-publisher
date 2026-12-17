@@ -70,6 +70,76 @@ def clean_tinymce_body(raw: str) -> str:
     return s
 
 
+def join_editor_blocks(blocks: list) -> str:
+    """按 DOM 块级节点拼接编辑器正文（单 \\n 分段，保留刚按回车后的尾 \\n）。
+
+    2026-12-17 实测：起点 write.qq.com 的 TinyMCE 把每段包在 <p>...</p> 中，
+    浏览器对 <p> 的 innerText 会受 CSS 段落边距影响输出 \\n\\n 甚至末尾 \\n\\n\\n，
+    导致打字纠偏误以为多出换行而发 Backspace 删掉空 <p>（出现 28 vs 29 字死锁）。
+    直接按块级节点取值并用单个 \\n 拼接，可与本地原稿 \\n 换行 100% 对齐。
+    """
+    if not blocks:
+        return ""
+    cleaned = [
+        (b or "")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u200b", "")
+        .replace("\ufeff", "")
+        for b in blocks
+    ]
+    if len(cleaned) == 1 and cleaned[0] == "":
+        return ""
+    return "\n".join(cleaned)
+
+
+_EXTRACT_RICH_BLOCKS_JS = """
+const _extractBlocks = (el) => {
+    if (!el) return null;
+    const BLOCK_TAGS = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE']);
+    const children = Array.from(el.childNodes || []);
+    if (!children.some((n) => n.nodeType === 1 && BLOCK_TAGS.has(n.tagName))) {
+        return null;
+    }
+    const lines = [];
+    let inlineBuf = '';
+    const flushInline = () => {
+        if (inlineBuf.replace(/[\\s\\u200b\\ufeff]/g, '').length > 0) {
+            lines.push(inlineBuf);
+        }
+        inlineBuf = '';
+    };
+    const blockText = (node) => {
+        const clone = node.cloneNode(true);
+        clone.querySelectorAll('br[data-mce-bogus="1"]').forEach((br) => br.remove());
+        const txtNoBr = (clone.textContent || '').replace(/[\\u200b\\ufeff]/g, '');
+        const brs = Array.from(clone.querySelectorAll('br'));
+        if (!txtNoBr && brs.length <= 1) {
+            return '';
+        }
+        const lastBr = brs.length ? brs[brs.length - 1] : null;
+        if (lastBr && lastBr === clone.lastChild) {
+            lastBr.remove();
+        }
+        clone.querySelectorAll('br').forEach((br) => br.replaceWith('\\n'));
+        return clone.textContent || '';
+    };
+    for (const n of children) {
+        if (n.nodeType === 1 && BLOCK_TAGS.has(n.tagName)) {
+            flushInline();
+            lines.push(blockText(n));
+        } else if (n.nodeType === 1 && n.tagName === 'BR') {
+            flushInline();
+        } else {
+            inlineBuf += n.textContent || '';
+        }
+    }
+    flushInline();
+    return lines;
+};
+"""
+
+
 def parse_qidian_book_items(raw_items: list) -> list:
     """解析 write.qq.com 作品卡片列表（按 book_id 去重）。"""
     out = []
@@ -584,8 +654,18 @@ class PlaywrightQidianDriverBase(QidianDriver):
                     if (!toEnd) return;
                     const selObj = window.getSelection();
                     const range = document.createRange();
-                    range.selectNodeContents(el);
-                    range.collapse(false);
+                    const target = el.lastElementChild || el;
+                    const isEmptyBlock =
+                        target !== el
+                        && (target.textContent || '').replace(/[\\u200b\\ufeff]/g, '') === ''
+                        && target.querySelectorAll('br').length <= 1;
+                    if (isEmptyBlock) {
+                        range.setStart(target, 0);
+                        range.collapse(true);
+                    } else {
+                        range.selectNodeContents(target);
+                        range.collapse(false);
+                    }
                     selObj.removeAllRanges();
                     selObj.addRange(range);
                 }""",
@@ -643,27 +723,56 @@ class PlaywrightQidianDriverBase(QidianDriver):
         fr = await self._get_body_frame()
         if fr is not None:
             try:
-                raw = await fr.evaluate(
-                    "() => { const el = document.querySelector('body#tinymce') || document.body; return el ? (el.innerText || el.textContent || '') : ''; }"
+                res = await fr.evaluate(
+                    "() => {\n"
+                    + _EXTRACT_RICH_BLOCKS_JS
+                    + """
+                    const el = document.querySelector('body#tinymce') || document.body;
+                    if (!el) return { blocks: null, raw: '' };
+                    const blocks = _extractBlocks(el);
+                    if (Array.isArray(blocks)) return { blocks, raw: '' };
+                    return { blocks: null, raw: el.innerText || el.textContent || '' };
+                    }"""
                 )
-                return clean_tinymce_body(str(raw or ""))
+                if isinstance(res, dict) and isinstance(res.get("blocks"), list):
+                    return join_editor_blocks(res["blocks"])
+                return clean_tinymce_body(str((res or {}).get("raw") or ""))
             except Exception:
                 pass
         if self._page is None:
             return ""
-        val = await self._page.evaluate(
-            """(sels) => {
-                for (const sel of sels) {
-                    const el = document.querySelector(sel);
-                    if (!el || el.offsetParent === null) continue;
-                    if (el.tagName === 'TEXTAREA') return el.value || '';
-                    return el.innerText || el.textContent || '';
+        res = await self._page.evaluate(
+            "(sels) => {\n"
+            + _EXTRACT_RICH_BLOCKS_JS
+            + """
+            for (const sel of sels) {
+                const el = document.querySelector(sel);
+                if (!el || el.offsetParent === null) continue;
+                if (el.tagName === 'TEXTAREA') {
+                    return { kind: 'textarea', raw: el.value || '' };
                 }
-                return '';
+                const blocks = _extractBlocks(el);
+                if (Array.isArray(blocks)) return { kind: 'blocks', blocks };
+                return { kind: 'raw', raw: el.innerText || el.textContent || '' };
+            }
+            return { kind: 'raw', raw: '' };
             }""",
             list(self.selectors.body_editors),
         )
-        return clean_tinymce_body(str(val or ""))
+        if isinstance(res, dict):
+            kind = res.get("kind")
+            if kind == "blocks" and isinstance(res.get("blocks"), list):
+                return join_editor_blocks(res["blocks"])
+            if kind == "textarea":
+                return (
+                    str(res.get("raw") or "")
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                    .replace("\u200b", "")
+                    .replace("\ufeff", "")
+                )
+            return clean_tinymce_body(str(res.get("raw") or ""))
+        return ""
 
     async def read_word_count(self) -> int:
         if self._page is None:

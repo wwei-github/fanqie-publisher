@@ -34,6 +34,7 @@ class FakeCDPEditor:
         self.events = []
         self.ime_composition_count = 0
         self.insert_text_count = 0
+        self.enter_events = []
         self.key_event_count = 0
         self.paste_count = 0
 
@@ -56,6 +57,7 @@ class FakeCDPEditor:
             key = params.get("key", "")
             if etype in ("rawKeyDown", "keyDown"):
                 if key == "Enter":
+                    self.enter_events.append(dict(params))
                     self.composition = ""
                     self.buffer += "\n"
                 elif key == "Backspace":
@@ -183,6 +185,20 @@ async def run_all():
     check("停在中间且已敲内容精确匹配前缀",
           50 <= res5.typed_chars < len(SAMPLE_400)
           and ed5.buffer == SAMPLE_400[:res5.typed_chars])
+
+    print("== 测试 6：Enter 发送 keyDown 且带 text='\\r' 兼容原生编辑器 ==")
+    ed6 = FakeCDPEditor()
+    typer6 = HumanTyper(
+        ed6,
+        TypingConfig(wpm_min=100, wpm_max=150, typo_rate=0.0, enable_long_pauses=False, time_scale=0.0),
+    )
+    await typer6.type_text("第一段\n第二段")
+    check("Enter 事件记录 1 次且含 text='\\r'",
+          len(ed6.enter_events) == 1
+          and ed6.enter_events[0].get("type") == "keyDown"
+          and ed6.enter_events[0].get("text") == "\r",
+          ed6.enter_events)
+    check("两段结果精准匹配", ed6.buffer == "第一段\n第二段")
 
 
 asyncio.run(run_all())

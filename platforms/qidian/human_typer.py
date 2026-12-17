@@ -328,7 +328,7 @@ class HumanTyper:
         await self._send_key("Backspace", code="Backspace", vk=8)
 
     async def _send_enter(self):
-        await self._send_key("Enter", code="Enter", vk=13)
+        await self._send_key("Enter", code="Enter", vk=13, text="\r")
 
     async def _send_ime_composition(self, comp_text: str):
         n = len(comp_text)

@@ -36,6 +36,7 @@ from platforms.qidian.driver_base import (  # noqa: E402
     QidianPublishRejectedError,
     QidianSubmitEvidence,
     clean_tinymce_body,
+    join_editor_blocks,
     parse_qidian_book_items,
     parse_qidian_volume_chapters,
 )
@@ -164,6 +165,16 @@ check("parse_qidian_volume_chapters 支持不带前缀按卷过滤",
 
 check("clean_tinymce_body 空编辑器单换行清洗为空串", clean_tinymce_body("\n") == "" and clean_tinymce_body("\r\n") == "")
 check("clean_tinymce_body 保留真实多行正文", clean_tinymce_body("第一段\n第二段\n") == "第一段\n第二段")
+
+print("== join_editor_blocks TinyMCE 块级段落拼接（回归：段间不得双换行，刚按回车保留尾\\n） ==")
+check("空编辑器 [''] / [] 返回空串", join_editor_blocks([""]) == "" and join_editor_blocks([]) == "")
+ch36_p1 = "二月十二日巳时，青河县县衙后堂气压低得几乎让人喘不过气。"
+check("单段正文原样 28 字", len(join_editor_blocks([ch36_p1])) == 28 and join_editor_blocks([ch36_p1]) == ch36_p1)
+after_enter = join_editor_blocks([ch36_p1, ""])
+check("刚按回车后两块精确 29 字且以单\\n结尾", after_enter == ch36_p1 + "\n" and len(after_enter) == 29, repr(after_enter))
+check("两段正文以单\\n连接而非\\n\\n", join_editor_blocks(["第一段。", "第二段。"]) == "第一段。\n第二段。")
+check("显式空段保留空行", join_editor_blocks(["第一段。", "", "第二段。"]) == "第一段。\n\n第二段。")
+check("清洗零宽字符与CRLF", join_editor_blocks(["\ufeff第一\u200b段\r\n", ""]) == "第一段\n\n")
 
 if FAILED:
     print(f"FAILED: {FAILED}")
