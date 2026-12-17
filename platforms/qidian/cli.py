@@ -3,7 +3,9 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
+from typing import Optional
 
 import fanqie_upload as fu
 from platforms.qidian.driver_base import (
@@ -37,6 +39,55 @@ def _filter_qidian_mtime(files: list, parsed: list, after_raw: str, before_raw: 
         kept_files.append(fp)
         kept_parsed.append(item)
     return kept_files, kept_parsed
+
+
+_QIDIAN_CH_PREFIX_RE = re.compile(r"^(第\s*[\d零一二三四五六七八九十百千万两]+\s*[章回节话])")
+
+
+def _extract_raw_chapter_prefix(fp: Path, *, volume_files: bool = False) -> str:
+    """从单章文件首行标题或文件名提取原始「第X章」前缀，保留汉字/数字原始样式。"""
+    if not volume_files:
+        try:
+            text = fp.read_text(encoding="utf-8-sig").strip()
+        except UnicodeDecodeError:
+            text = fp.read_text(encoding="gbk", errors="replace").strip()
+        except OSError:
+            text = ""
+        if text:
+            first = text.split("\n", 1)[0].strip()
+            first = re.sub(r"^#{1,6}\s+", "", first).strip()
+            m = _QIDIAN_CH_PREFIX_RE.match(first)
+            if m:
+                return m.group(1).strip()
+
+    stem = re.sub(r"^\d+[_\-\s.]*", "", fp.stem.strip())
+    m_stem = _QIDIAN_CH_PREFIX_RE.match(stem)
+    if m_stem:
+        return m_stem.group(1).strip()
+    return ""
+
+
+def format_qidian_title(
+    fp: Path,
+    chapter_num: Optional[str],
+    title: str,
+    *,
+    volume_files: bool = False,
+) -> str:
+    """起点只有一个单框 #inputTitle（要求含「第X章 章节名」），还原被番茄通用解析器剥掉的章号前缀。"""
+    clean_title = (title or "").strip()
+    if _QIDIAN_CH_PREFIX_RE.match(clean_title):
+        return clean_title
+
+    prefix = _extract_raw_chapter_prefix(fp, volume_files=volume_files)
+    if not prefix and chapter_num is not None and str(chapter_num).strip():
+        prefix = f"第{str(chapter_num).strip()}章"
+
+    if not prefix:
+        return clean_title
+    if not clean_title or clean_title == prefix:
+        return prefix
+    return f"{prefix} {clean_title}"
 
 
 def load_qidian_chapters(
@@ -81,11 +132,12 @@ def load_qidian_chapters(
 
     jobs = []
     for fp, (cnum, title, content) in zip(files, parsed):
+        cnum_str = str(cnum) if cnum is not None else None
         jobs.append(
             ChapterJob(
                 file=fp.name,
-                chapter_num=str(cnum) if cnum is not None else None,
-                title=title,
+                chapter_num=cnum_str,
+                title=format_qidian_title(fp, cnum_str, title, volume_files=volume_files),
                 body=fu._prepare_body(content),
             )
         )

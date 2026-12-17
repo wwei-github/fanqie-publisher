@@ -70,6 +70,40 @@ def main():
     _, _, content4 = fu.parse_md_file(fp4)
     check("无标题: 全文保留", content4 == "纯正文\n第二行")
 
+    # 5) 首行 ## 二级 Markdown 标题（真实章文件常见格式）
+    fp5 = d / "036_第三十六章 谁填的春字四十二.md"
+    fp5.write_text(
+        "## 第三十六章 谁填的春字四十二\n\n二月十二日巳时，青河县县衙后堂。",
+        encoding="utf-8",
+    )
+    cnum5, title5, content5 = fu.parse_md_file(fp5)
+    check("首行 ## 标题: 章号为 36", cnum5 == "36", f"cnum={cnum5!r}")
+    check("首行 ## 标题: 标题不含章前缀", title5 == "谁填的春字四十二", f"title={title5!r}")
+    check("首行 ## 标题: 正文不再包含章标题", "第三十六章" not in content5, f"content={content5!r}")
+    check("首行 ## 标题: 正文从第一段开始", content5.startswith("二月十二日巳时"), f"content={content5!r}")
+
+    # 6) 首行 ### 三级 Markdown 标题
+    fp6 = d / "d.md"
+    fp6.write_text("### 第5章 三级标题\n正文内容5", encoding="utf-8")
+    cnum6, title6, content6 = fu.parse_md_file(fp6)
+    check("首行 ### 标题: 章号为 5", cnum6 == "5", f"cnum={cnum6!r}")
+    check("首行 ### 标题: 标题正确", title6 == "三级标题", f"title={title6!r}")
+    check("首行 ### 标题: 正文不含标题", content6 == "正文内容5", f"content={content6!r}")
+
+    # 7) 首行纯文本「第X章 ...」（无 # 号）
+    fp7 = d / "036_txt.md"
+    fp7.write_text("第三十六章 谁填的春字四十二\n\n二月十二日巳时。", encoding="utf-8")
+    cnum7, title7, content7 = fu.parse_md_file(fp7)
+    check("首行纯文本章标题: 章号为 36", cnum7 == "36", f"cnum={cnum7!r}")
+    check("首行纯文本章标题: 标题正确", title7 == "谁填的春字四十二", f"title={title7!r}")
+    check("首行纯文本章标题: 正文不含章标题", "第三十六章" not in content7, f"content={content7!r}")
+
+    # 8) 首行是带「第X章」的叙事长句/句号结尾句子：不得误删为标题
+    fp8 = d / "001_narrative.md"
+    fp8.write_text("第一章的故事早就结束了，那是十年前的冬天。\n第二段正文。", encoding="utf-8")
+    _, _, content8 = fu.parse_md_file(fp8)
+    check("首行叙事句: 保留在正文中", content8.startswith("第一章的故事早就结束了"), f"content={content8!r}")
+
     print(f"\n{PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 
