@@ -10,7 +10,9 @@ import fanqie_upload as fu
 from platforms.qidian.checkpoint import (
     CheckpointStore,
     QidianCheckpoint,
+    evaluate_draft_content,
     evaluate_resume,
+    longest_common_prefix_len,
     normalize_text,
     text_sha256,
 )
@@ -55,6 +57,32 @@ def _norm_title_for_match(title: str) -> str:
     return s
 
 
+def find_matching_draft(job: ChapterJob, drafts: list):
+    """按标题（优先完整匹配，其次去章号后缀且章号不冲突）匹配草稿箱中已有草稿。"""
+    if not drafts:
+        return None
+    want_raw = re.sub(r"\s+", "", (job.title or "").strip())
+    want_norm = _norm_title_for_match(job.title)
+    want_cnum = str(job.chapter_num).strip() if job.chapter_num else ""
+
+    for ent in drafts:
+        et_raw = re.sub(r"\s+", "", (getattr(ent, "title", "") or "").strip())
+        if want_raw and et_raw == want_raw:
+            return ent
+
+    if not want_norm:
+        return None
+    for ent in drafts:
+        raw_t = (getattr(ent, "title", "") or "").strip()
+        if _norm_title_for_match(raw_t) != want_norm:
+            continue
+        ent_cnum = fu._extract_chapter_num(raw_t)
+        if want_cnum and ent_cnum and str(ent_cnum) != want_cnum:
+            continue
+        return ent
+    return None
+
+
 def reconcile_published_chapters(succeeded_jobs: list, online_entries: list) -> list:
     """比对批内记成功的章节与平台真实章节列表，返回平台上找不到的章标签。"""
     raw_titles = set()
@@ -74,14 +102,6 @@ def reconcile_published_chapters(succeeded_jobs: list, online_entries: list) -> 
         label = f"第{job.chapter_num}章 {job.title}" if job.chapter_num else job.title
         missing.append(label)
     return missing
-
-
-def _longest_common_prefix_len(a: str, b: str) -> int:
-    limit = min(len(a), len(b))
-    i = 0
-    while i < limit and a[i] == b[i]:
-        i += 1
-    return i
 
 
 _MAX_LOCAL_HEAL_CHARS = 35
@@ -145,7 +165,7 @@ class QidianRunner:
         if actual == expected_prefix:
             return actual
 
-        k = _longest_common_prefix_len(actual, expected_prefix)
+        k = longest_common_prefix_len(actual, expected_prefix)
         del_n = len(actual) - k
         add_tail = expected_prefix[k:]
         if del_n > _MAX_LOCAL_HEAL_CHARS or len(add_tail) > _MAX_LOCAL_HEAL_CHARS:
@@ -173,6 +193,15 @@ class QidianRunner:
                 f"正文局部纠偏后仍不一致（实读 {len(actual2)} 字，预期 {len(expected_prefix)} 字）"
             )
         return actual2
+
+    async def _trim_draft_tail(self, expected_prefix: str, trim_n: int) -> bool:
+        """回删草稿末尾异常残留字并回读校验是否 100% 回到预期前缀。"""
+        if trim_n > 0:
+            await self.driver.focus_body(to_end=True)
+            for _ in range(trim_n):
+                await self._send_backspace_cdp()
+        actual = normalize_text(await self.driver.read_body())
+        return actual == expected_prefix
 
     async def _type_title_verified(self, title: str) -> None:
         want = (title or "").strip()
@@ -328,28 +357,64 @@ class QidianRunner:
                     heal_failures = {"count": 0}
 
                     try:
+                        draft_opened = False
+                        action, offset, trim_n, reason = ("fresh", 0, 0, "")
+
                         has_cp_for_job = (
                             cp is not None
                             and cp.book_id == str(book_id)
                             and cp.volume == str(volume)
                             and cp.file == str(job.file)
+                            and bool((cp.draft_id or "").strip())
                         )
                         if has_cp_for_job and cp is not None:
-                            opened = await self.driver.open_draft(book_id, cp.draft_id)
-                            if not opened:
-                                action, offset, reason = ("fresh", 0, "线上草稿已不存在，开新章")
-                            else:
+                            if await self.driver.open_draft(book_id, cp.draft_id):
+                                draft_opened = True
+                                draft_id = cp.draft_id
                                 editor_body = await self.driver.read_body()
-                                action, offset, reason = evaluate_resume(
-                                    cp, book_id=book_id, volume=volume, file_name=job.file,
-                                    target_body=norm_body, editor_body=editor_body,
+                                if cp.text_sha256 != body_sha:
+                                    action, offset, reason = evaluate_resume(
+                                        cp, book_id=book_id, volume=volume, file_name=job.file,
+                                        target_body=norm_body, editor_body=editor_body,
+                                    )
+                                else:
+                                    action, offset, trim_n, reason = evaluate_draft_content(
+                                        norm_body, editor_body,
+                                        max_tail_trim=_MAX_LOCAL_HEAL_CHARS,
+                                    )
+
+                        if not draft_opened and hasattr(self.driver, "list_drafts"):
+                            online_drafts = await self.driver.list_drafts(book_id)
+                            matched_draft = find_matching_draft(job, online_drafts)
+                            if matched_draft is not None and await self.driver.open_draft(book_id, matched_draft.chapter_id):
+                                draft_opened = True
+                                draft_id = matched_draft.chapter_id
+                                editor_body = await self.driver.read_body()
+                                action, offset, trim_n, reason = evaluate_draft_content(
+                                    norm_body, editor_body,
+                                    max_tail_trim=_MAX_LOCAL_HEAL_CHARS,
                                 )
+
+                        if draft_opened:
+                            if action == "trim_resume":
+                                if await self._trim_draft_tail(norm_body[:offset], trim_n):
+                                    action = "resume"
+                                    reason = f"已自动清理草稿末尾 {trim_n} 字异常残留，从第 {offset} 字继续"
+                                else:
+                                    action = "conflict"
+                                    reason = f"草稿末尾 {trim_n} 字异常残留自动清理失败，拒绝覆盖以免写乱"
+
                             if action == "conflict":
                                 if resume_policy == "discard":
                                     self.checkpoint_store.clear()
+                                    draft_id = ""
+                                    start_offset = 0
+                                    draft_opened = False
                                     action = "fresh"
                                 elif resume_policy == "skip":
                                     skipped += 1
+                                    if on_batch_progress:
+                                        on_batch_progress(idx + 1, total)
                                     continue
                                 else:
                                     return BatchResult(
@@ -358,12 +423,26 @@ class QidianRunner:
                                         summary=reason, conflict_detail=reason,
                                         driver_mode=self.driver.driver_mode,
                                     )
-                            if action in ("resume", "complete"):
+                            elif action == "complete":
                                 start_offset = offset
-                                draft_id = cp.draft_id
+                                if mode == "draft":
+                                    cur_title = (await self.driver.read_title()).strip()
+                                    if cur_title == (job.title or "").strip():
+                                        if has_cp_for_job:
+                                            self.checkpoint_store.clear()
+                                        skipped += 1
+                                        _emit("info", f"草稿「{job.title}」已完整存在，跳过重复保存")
+                                        if on_batch_progress:
+                                            on_batch_progress(idx + 1, total)
+                                        continue
+                                _emit("info", f"核验「{job.title}」: {reason}")
+                            elif action == "resume":
+                                start_offset = offset
                                 _emit("info", f"续打「{job.title}」: {reason}")
+                            else:
+                                start_offset = 0
 
-                        if start_offset == 0 and not draft_id:
+                        if not draft_opened and start_offset == 0 and not draft_id:
                             await self.driver.open_new_chapter(book_id, volume)
                             existing_body = normalize_text(await self.driver.read_body())
                             existing_title = (await self.driver.read_title()).strip()
@@ -485,6 +564,8 @@ class QidianRunner:
                         )
 
                 summary = f"完成！成功 {success}/{total} 章"
+                if skipped > 0:
+                    summary += f"，跳过 {skipped} 章"
                 if reconcile_missing:
                     summary += f"（⚠ 对账缺失 {len(reconcile_missing)} 章）"
                 return BatchResult(

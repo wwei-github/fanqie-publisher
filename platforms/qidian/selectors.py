@@ -120,6 +120,7 @@ class QidianSelectors:
         "[data-chapter-id]",
     )
     draft_row_selectors: tuple = (
+        "ol.tab-coll-draft li",
         ".draft-item",
         ".draft-list tr",
         "[data-draft-id]",

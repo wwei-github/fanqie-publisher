@@ -190,6 +190,24 @@ def parse_qidian_book_items(raw_items: list) -> list:
     return out
 
 
+def parse_qidian_draft_items(raw_items: list) -> list:
+    """解析 write.qq.com 草稿箱条目（过滤 -1/new 占位并按 draft_id 去重）。"""
+    out = []
+    seen = set()
+    for it in raw_items or []:
+        if not isinstance(it, dict):
+            continue
+        did = str(it.get("id") or it.get("draft_id") or "").strip()
+        title = str(it.get("title") or "").strip()
+        if not did or did in ("-1", "new") or not title:
+            continue
+        if did in seen:
+            continue
+        seen.add(did)
+        out.append(QidianChapterEntry(chapter_id=did, title=title, status="draft"))
+    return out
+
+
 def _strip_vol_prefix(name: str) -> str:
     return re.sub(r"^第[\d零一二三四五六七八九十百千万]+卷[：:\s]*", "", (name or "").strip()).strip()
 
@@ -287,6 +305,10 @@ class QidianDriver(ABC):
     @abstractmethod
     async def open_new_chapter(self, book_id: str, volume_name: str = "") -> None:
         pass
+
+    async def list_drafts(self, book_id: str) -> list:
+        """列出当前作品草稿箱中的已有草稿，默认返回空列表。"""
+        return []
 
     @abstractmethod
     async def open_draft(self, book_id: str, draft_id: str) -> bool:
@@ -693,6 +715,61 @@ class PlaywrightQidianDriverBase(QidianDriver):
                 await asyncio.sleep(0.3)
         except Exception:
             pass
+
+    async def list_drafts(self, book_id: str) -> list:
+        """扫描左侧草稿箱列表（2026-12-17 实测：ol.tab-coll-draft li 随编辑器页自动装载）。"""
+        page = self._page
+        if page is None:
+            return []
+        cur_url = (page.url or "").lower()
+        if book_id and f"/cbid/{str(book_id).lower()}" not in cur_url:
+            target = self.selectors.new_chapter_url_tpl.format(book_id=book_id)
+            await page.goto(target, wait_until="domcontentloaded")
+            await asyncio.sleep(0.8)
+            if await self.has_captcha():
+                raise QidianCaptchaBlockedError("检测到安全验证码，请人工完成后再继续")
+            if not await self.check_login():
+                raise QidianAuthRequiredError("起点登录状态已失效，请重新登录")
+
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            ready = await page.evaluate(
+                """(sels) => {
+                    for (const s of sels) {
+                        if (document.querySelectorAll(s).length > 0) return true;
+                    }
+                    return Boolean(document.querySelector('#inputTitle, ol.tab-coll-draft'));
+                }""",
+                list(self.selectors.draft_row_selectors),
+            )
+            if ready:
+                break
+            await asyncio.sleep(0.2)
+
+        raw = await page.evaluate(
+            """(sels) => {
+                for (const sel of sels) {
+                    const els = document.querySelectorAll(sel);
+                    if (!els.length) continue;
+                    const out = [];
+                    for (const el of els) {
+                        const did = (el.id || el.getAttribute('data-draft-id') || '').trim();
+                        const titleEl = el.querySelector('.tab-coll-title') || el.querySelector('.draft-title') || el.querySelector('a');
+                        let title = '';
+                        if (titleEl) {
+                            title = (titleEl.getAttribute('title') || titleEl.textContent || '').trim();
+                        } else {
+                            title = (el.innerText || '').trim().split('\\n')[0].trim();
+                        }
+                        out.push({ id: did, title });
+                    }
+                    return out;
+                }
+                return [];
+            }""",
+            list(self.selectors.draft_row_selectors),
+        )
+        return parse_qidian_draft_items(raw or [])
 
     async def open_draft(self, book_id: str, draft_id: str) -> bool:
         page = self._page

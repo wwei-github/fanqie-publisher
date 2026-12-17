@@ -4,6 +4,7 @@
 from platforms.qidian.checkpoint import (
     CheckpointStore,
     QidianCheckpoint,
+    evaluate_draft_content,
     evaluate_resume,
     normalize_text,
     text_sha256,
@@ -24,6 +25,7 @@ from platforms.qidian.driver_base import (
     QidianDriverError,
     QidianPublishRejectedError,
     QidianSubmitEvidence,
+    parse_qidian_draft_items,
 )
 from platforms.qidian.driver_electron import (
     ElectronCDPDriver,
@@ -110,6 +112,7 @@ __all__ = [
     "char_to_pinyin",
     "create_qidian_driver",
     "dispatch_qidian_command",
+    "evaluate_draft_content",
     "evaluate_resume",
     "find_qidian_app_candidates",
     "format_probe_report",
@@ -119,6 +122,7 @@ __all__ = [
     "load_selectors",
     "normalize_qidian_config",
     "normalize_text",
+    "parse_qidian_draft_items",
     "probe_cdp_port",
     "probe_qidian_desktop",
     "qidian_auth_path",

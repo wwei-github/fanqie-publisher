@@ -97,6 +97,9 @@ class MockQidianDriver(QidianDriver):
         self.drafts = {}
         self.publish_calls = 0
         self.draft_counter = 0
+        self.save_draft_calls = 0
+        self.open_new_calls = 0
+        self.opened_draft_ids = []
 
     @property
     def driver_mode(self) -> str:
@@ -155,12 +158,14 @@ class MockQidianDriver(QidianDriver):
         return ["正文卷"]
 
     async def open_new_chapter(self, book_id: str, volume_name: str = "") -> None:
+        self.open_new_calls += 1
         self.title = ""
         self.body = "残余旧内容" if self.dirty_on_new else ""
 
     async def open_draft(self, book_id: str, draft_id: str) -> bool:
         if draft_id not in self.drafts:
             return False
+        self.opened_draft_ids.append(draft_id)
         t, b = self.drafts[draft_id]
         self.title = t
         self.body = b
@@ -187,7 +192,14 @@ class MockQidianDriver(QidianDriver):
     async def clear_body(self) -> None:
         self.body = ""
 
+    async def list_drafts(self, book_id: str) -> list:
+        return [
+            QidianChapterEntry(chapter_id=did, title=t, status="draft")
+            for did, (t, _b) in self.drafts.items()
+        ]
+
     async def save_draft(self) -> str:
+        self.save_draft_calls += 1
         self.draft_counter += 1
         did = f"dr_{self.draft_counter}"
         self.drafts[did] = (self.title, self.body)
@@ -403,6 +415,76 @@ async def run_all():
         check("段内断点台账同步记录自动保存草稿 ID",
               seen_cp_draft_id["val"] == "101318668398412295",
               repr(seen_cp_draft_id["val"]))
+
+        print("== 测试 11：无本地断点时扫描草稿箱发现同名半成品草稿 -> 续打至一致且不建重名新章 ==")
+        drv11 = MockQidianDriver()
+        ch11_body = "最后留在桌上的，是那本从私盐仓黑漆铁盒里起获的暗账。白日里他们光顾着核对前面十七名苦力的去向和银钱账目。\n第二段夜色深沉。"
+        drv11.drafts["dr_exist_11"] = ("第三十七章 招魂纸", ch11_body[:28])
+        job11 = ChapterJob(file="037_第三十七章 招魂纸.md", chapter_num="37", title="第三十七章 招魂纸", body=ch11_body)
+        runner11 = QidianRunner(
+            drv11, TypingConfig(typo_rate=0.0, seed=11, time_scale=0.0),
+            checkpoint_store=CheckpointStore(tmp_dir / "cp11.json"),
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        res11 = await runner11.run_batch(book_id="b1", volume="正文卷", chapters=[job11], mode="publish")
+        check("无断点精确续打并发布成功",
+              res11.ok and res11.success == 1 and normalize_text(drv11.body) == ch11_body
+              and drv11.opened_draft_ids == ["dr_exist_11"] and drv11.open_new_calls == 0,
+              f"{res11.summary}, opened={drv11.opened_draft_ids}, open_new={drv11.open_new_calls}")
+
+        print("== 测试 12：无本地断点时草稿箱已有 100% 一致同名草稿 -> draft跳过 / publish直接发 ==")
+        drv12a = MockQidianDriver()
+        drv12a.drafts["dr_full_12"] = ("第三十七章 招魂纸", ch11_body)
+        runner12a = QidianRunner(
+            drv12a, TypingConfig(typo_rate=0.0, seed=12, time_scale=0.0),
+            checkpoint_store=CheckpointStore(tmp_dir / "cp12a.json"),
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        res12a = await runner12a.run_batch(book_id="b1", volume="正文卷", chapters=[job11], mode="draft")
+        check("draft模式100%一致同名草稿自动跳过不重复保存",
+              res12a.ok and res12a.skipped == 1 and res12a.success == 0 and drv12a.save_draft_calls == 0,
+              res12a.summary)
+
+        drv12b = MockQidianDriver()
+        drv12b.drafts["dr_full_12"] = ("第三十七章 招魂纸", ch11_body)
+        runner12b = QidianRunner(
+            drv12b, TypingConfig(typo_rate=0.0, seed=12, time_scale=0.0),
+            checkpoint_store=CheckpointStore(tmp_dir / "cp12b.json"),
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        res12b = await runner12b.run_batch(book_id="b1", volume="正文卷", chapters=[job11], mode="publish")
+        check("publish模式100%一致同名草稿直接终检并发布",
+              res12b.ok and res12b.success == 1 and res12b.skipped == 0 and drv12b.publish_calls == 1,
+              res12b.summary)
+
+        print("== 测试 13：无断点草稿尾部少量脏拼音（17字）自动清理续传；大段分歧则冲突中止 ==")
+        drv13 = MockQidianDriver()
+        ch13_dirty = "最后留在桌上的，是那本从私盐仓黑漆铁盒里起获的暗账。bai白日里他们光顾着核对qian"
+        drv13.drafts["101318668398412295"] = ("第三十七章 招魂纸", ch13_dirty)
+        runner13 = QidianRunner(
+            drv13, TypingConfig(typo_rate=0.0, seed=13, time_scale=0.0),
+            checkpoint_store=CheckpointStore(tmp_dir / "cp13.json"),
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        res13 = await runner13.run_batch(book_id="b1", volume="正文卷", chapters=[job11], mode="publish")
+        check("尾部17字脏残留自动清理并续打至100%一致发布",
+              res13.ok and res13.success == 1 and normalize_text(drv13.body) == ch11_body
+              and drv13.opened_draft_ids == ["101318668398412295"] and drv13.open_new_calls == 0,
+              f"{res13.summary}, opened={drv13.opened_draft_ids}, open_new={drv13.open_new_calls}")
+
+        drv13_bad = MockQidianDriver()
+        drv13_bad.drafts["dr_conflict"] = ("第三十七章 招魂纸", "这是一整段与本地原稿毫无关系的重写草稿内容，必须报冲突。")
+        runner13_bad = QidianRunner(
+            drv13_bad, TypingConfig(typo_rate=0.0, seed=13, time_scale=0.0),
+            checkpoint_store=CheckpointStore(tmp_dir / "cp13_bad.json"),
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        res13_bad = await runner13_bad.run_batch(
+            book_id="b1", volume="正文卷", chapters=[job11], mode="publish", resume_policy="ask",
+        )
+        check("大段内容不一致草稿触发conflict安全中止不覆盖",
+              not res13_bad.ok and res13_bad.status == "conflict" and drv13_bad.publish_calls == 0,
+              res13_bad.summary)
 
 
 asyncio.run(run_all())

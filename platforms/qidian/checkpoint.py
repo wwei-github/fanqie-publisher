@@ -19,6 +19,15 @@ def normalize_text(text: str) -> str:
     return s
 
 
+def longest_common_prefix_len(a: str, b: str) -> int:
+    """返回两个字符串的最长公共前缀长度。"""
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
 def text_sha256(text: str) -> str:
     """计算归一化后正文的 UTF-8 SHA-256 摘要。"""
     norm = normalize_text(text)
@@ -142,3 +151,45 @@ def evaluate_resume(
     if norm_target.startswith(norm_editor):
         return ("resume", len(norm_editor), f"精确前缀匹配，将从第 {len(norm_editor)} 字继续")
     return ("conflict", 0, "编辑器现有正文与本地原稿前缀不一致，疑似被修改，拒绝盲目追加")
+
+
+def evaluate_draft_content(
+    target_body: str,
+    editor_body: str,
+    *,
+    max_tail_trim: int = 35,
+    min_prefix_for_trim: int = 20,
+) -> tuple[str, int, int, str]:
+    """比对线上草稿与本地原稿正文，返回 (action, offset, trim_n, reason)。
+
+    action 取值：
+    - 'fresh': 线上草稿正文为空，从第 0 字敲入
+    - 'complete': 线上正文与本地原稿 100% 一致
+    - 'resume': 线上正文是本地原稿的严格前缀，直接从 offset 续打
+    - 'trim_resume': 前 >=min_prefix_for_trim 字匹配且末尾仅有 <=max_tail_trim 字异常残留（如切窗残留拼音），可回删 trim_n 字后从 offset 续打
+    - 'conflict': 大段内容分歧，禁止盲目覆盖
+    """
+    norm_target = normalize_text(target_body)
+    norm_editor = normalize_text(editor_body)
+    if norm_editor == "":
+        return ("fresh", 0, 0, "线上草稿正文为空，从头开始")
+    if norm_editor == norm_target:
+        return ("complete", len(norm_target), 0, "线上草稿正文已与本地原稿 100% 一致")
+    if norm_target.startswith(norm_editor):
+        return ("resume", len(norm_editor), 0, f"精确前缀匹配，将从第 {len(norm_editor)} 字继续")
+
+    k = longest_common_prefix_len(norm_editor, norm_target)
+    trim_n = len(norm_editor) - k
+    if k >= min_prefix_for_trim and 0 < trim_n <= max_tail_trim and trim_n < k:
+        return (
+            "trim_resume",
+            k,
+            trim_n,
+            f"前 {k} 字一致，末尾多出 {trim_n} 字异常残留，将回删重敲",
+        )
+    return (
+        "conflict",
+        k,
+        trim_n,
+        f"草稿内容与本地原稿在第 {k} 字后出现分歧（偏差 {trim_n} 字），拒绝盲目覆盖",
+    )

@@ -39,6 +39,7 @@ from platforms.qidian.driver_base import (  # noqa: E402
     extract_qidian_draft_id,
     join_editor_blocks,
     parse_qidian_book_items,
+    parse_qidian_draft_items,
     parse_qidian_volume_chapters,
 )
 
@@ -189,6 +190,23 @@ check("#ccid=new 视为新章空 ID",
       extract_qidian_draft_id("https://write.qq.com/portal/booknovels/chaptertmp/CBID/37686967004968009/addType/1.html#ccid=new") == "")
 check("提取 ?draftId=d123",
       extract_qidian_draft_id("https://write.qq.com/draft?draftId=d123") == "d123")
+
+print("== parse_qidian_draft_items 草稿箱条目解析 ==")
+parsed_drafts = parse_qidian_draft_items([
+    {"id": "-1", "title": "无章节名"},
+    {"id": "new", "title": "新建章节"},
+    {"id": "", "title": "空ID占位"},
+    {"id": "101318668398412295", "title": "第三十七章 招魂纸"},
+    {"id": "101318668398412295", "title": "第三十七章 招魂纸（重复）"},
+    {"id": "101317819269963171", "title": "第三十六章 谁填的春字四十二"},
+    {"id": "999", "title": ""},
+])
+check("过滤 -1/new/空条目并去重，保留2条真实草稿",
+      len(parsed_drafts) == 2
+      and [d.chapter_id for d in parsed_drafts] == ["101318668398412295", "101317819269963171"]
+      and parsed_drafts[0].title == "第三十七章 招魂纸"
+      and all(d.status == "draft" for d in parsed_drafts),
+      parsed_drafts)
 
 if FAILED:
     print(f"FAILED: {FAILED}")

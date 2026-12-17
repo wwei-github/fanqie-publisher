@@ -19,6 +19,7 @@ def check(label, cond, detail=""):
 from platforms.qidian.checkpoint import (  # noqa: E402
     CheckpointStore,
     QidianCheckpoint,
+    evaluate_draft_content,
     evaluate_resume,
     normalize_text,
     text_sha256,
@@ -96,6 +97,23 @@ with tempfile.TemporaryDirectory() as tmp:
         target_body=body, editor_body="第一段被人改过的内容。",
     )
     check("线上编辑区被人为改过返回 conflict", action_edited == "conflict")
+
+    print("== 无断点草稿正文直接比对 evaluate_draft_content ==")
+    dc_fresh = evaluate_draft_content(body, "")
+    check("空正文返回 fresh", dc_fresh[:3] == ("fresh", 0, 0), str(dc_fresh))
+    dc_full = evaluate_draft_content(body, "第一段内容。\r\n第二段内容，继续写下去。\u200b")
+    check("完全一致返回 complete", dc_full[:3] == ("complete", len(normalize_text(body)), 0), str(dc_full))
+    dc_resume = evaluate_draft_content(body, "第一段内容。\n第二")
+    check("严格前缀返回 resume", dc_resume[:3] == ("resume", len("第一段内容。\n第二"), 0), str(dc_resume))
+
+    ch37_target = "最后留在桌上的，是那本从私盐仓黑漆铁盒里起获的暗账。白日里他们光顾着核对前面十七名苦力的去向和银钱账目。"
+    ch37_dirty = "最后留在桌上的，是那本从私盐仓黑漆铁盒里起获的暗账。bai白日里他们光顾着核对qian"
+    dc_trim = evaluate_draft_content(ch37_target, ch37_dirty)
+    prefix_ok = "最后留在桌上的，是那本从私盐仓黑漆铁盒里起获的暗账。"
+    check("尾部少量脏残留（17字）返回 trim_resume 与精确偏移",
+          dc_trim[:3] == ("trim_resume", len(prefix_ok), 17), str(dc_trim))
+    dc_bad = evaluate_draft_content(ch37_target, "第一段被人彻底重写的完全不同长文本内容超过二十个字符。")
+    check("大段内容分歧返回 conflict", dc_bad[0] == "conflict", str(dc_bad))
 
     store.clear()
     check("clear() 后文件已移除", not cp_path.exists())
