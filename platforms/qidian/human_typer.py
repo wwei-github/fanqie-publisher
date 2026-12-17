@@ -262,6 +262,9 @@ class CadenceModel:
         }
 
 
+_PARA_CHECK_INTERVAL = 20
+
+
 class HumanTyper:
     """基于 CDP Input.* 事件的拟人逐字输入器。"""
 
@@ -558,7 +561,7 @@ class HumanTyper:
                 prog = _make_progress(idx)
                 if on_progress:
                     on_progress(prog)
-                if since_para_report >= 50 or idx >= total:
+                if since_para_report >= _PARA_CHECK_INTERVAL or idx >= total:
                     since_para_report = 0
                     if on_paragraph_done:
                         await on_paragraph_done(idx, text[:idx], prog)
@@ -614,7 +617,7 @@ class HumanTyper:
             if on_progress:
                 on_progress(prog)
 
-            if ch == "\n" or since_para_report >= 50 or idx >= total:
+            if ch == "\n" or since_para_report >= _PARA_CHECK_INTERVAL or idx >= total:
                 since_para_report = 0
                 if on_paragraph_done:
                     await on_paragraph_done(idx, text[:idx], prog)

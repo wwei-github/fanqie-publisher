@@ -350,6 +350,21 @@ class PlaywrightQidianDriverBase(QidianDriver):
     def cdp(self):
         return self._cdp
 
+    def current_draft_id(self) -> str:
+        """从当前页面 URL 提取起点自动保存/打开的草稿 ID（无则返回空串）。"""
+        if self._page is None:
+            return ""
+        return extract_qidian_draft_id(self._page.url or "")
+
+    async def _enable_focus_emulation(self) -> None:
+        """开启 CDP 焦点模拟，避免用户切到其他窗口触发 blur 把未上屏拼音落进 DOM（2026-12-17 实测）。"""
+        if self._cdp is None:
+            return
+        try:
+            await self._cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:
+            pass
+
     async def is_alive(self) -> bool:
         if self._page is None:
             return False

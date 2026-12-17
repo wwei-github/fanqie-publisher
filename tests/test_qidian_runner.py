@@ -88,6 +88,8 @@ class MockQidianDriver(QidianDriver):
         self.dirty_on_new = False
         self.drop_char_once = ""
         self.corrupt_body_on_open = False
+        self.inject_pinyin_leak_once = ()
+        self.auto_draft_id = ""
         self.submit_evidence = QidianSubmitEvidence(
             ok=True, api_confirmed=True, state_confirmed=True, chapter_id="c1"
         )
@@ -111,7 +113,16 @@ class MockQidianDriver(QidianDriver):
             if self.corrupt_body_on_open and len(self.body) > 15:
                 self.body = "X" * 30 + self.body
                 self.corrupt_body_on_open = False
+            if (
+                self.inject_pinyin_leak_once
+                and self.body.endswith(self.inject_pinyin_leak_once[0])
+            ):
+                self.body += self.inject_pinyin_leak_once[1]
+                self.inject_pinyin_leak_once = ()
             self.body += ch
+
+    def current_draft_id(self) -> str:
+        return self.auto_draft_id
 
     def backspace(self):
         if self.focus_target == "title":
@@ -356,6 +367,42 @@ async def run_all():
         )
         res9 = await runner9.run_batch(book_id="b1", volume="正文卷", chapters=[JOBS_2[0]], mode="publish")
         check("验证码返回 auth_required", res9.status == "auth_required" and not res9.ok)
+
+        print("== 测试 10：失焦拼音残留（bai）自动回退自愈且断点同步记录自动保存草稿 ID ==")
+        drv10 = MockQidianDriver()
+        drv10.inject_pinyin_leak_once = ("暗账。", "bai")
+        drv10.auto_draft_id = "101318668398412295"
+        cp10_store = CheckpointStore(tmp_dir / "cp10.json")
+        job10 = ChapterJob(
+            file="037_第三十七章 招魂纸.md",
+            chapter_num="37",
+            title="第三十七章 招魂纸",
+            body="黑漆暗账。白日里他们光顾着核对前面十七名苦力的去向和银钱账目，又忙着公堂审案与发还工钱，没顾上仔细翻检封底。",
+        )
+        runner10 = QidianRunner(
+            drv10,
+            TypingConfig(typo_rate=0.0, seed=10, time_scale=0.0),
+            checkpoint_store=cp10_store,
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        seen_cp_draft_id = {"val": ""}
+
+        def on_tp10(p):
+            if p.typed_chars >= 25 and not seen_cp_draft_id["val"]:
+                snap = cp10_store.load()
+                if snap is not None:
+                    seen_cp_draft_id["val"] = snap.draft_id
+
+        res10 = await runner10.run_batch(
+            book_id="b1", volume="正文卷", chapters=[job10], mode="publish",
+            on_typing_progress=on_tp10,
+        )
+        check("拼音残留自动回删重敲后精准发布",
+              res10.ok and res10.success == 1 and normalize_text(drv10.body) == job10.body,
+              res10.summary)
+        check("段内断点台账同步记录自动保存草稿 ID",
+              seen_cp_draft_id["val"] == "101318668398412295",
+              repr(seen_cp_draft_id["val"]))
 
 
 asyncio.run(run_all())

@@ -121,6 +121,7 @@ class QidianWebDriver(PlaywrightQidianDriverBase):
                 self._context = await self._browser.new_context()
             self._page = await self._context.new_page()
             self._cdp = await self._context.new_cdp_session(self._page)
+            await self._enable_focus_emulation()
             await self._page.goto(self.selectors.home_url, wait_until="domcontentloaded")
         except Exception:
             await self.close()

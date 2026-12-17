@@ -83,6 +83,7 @@ class ElectronCDPDriver(PlaywrightQidianDriverBase):
                 raise QidianDriverError("已连接桌面端 CDP，但未找到可操作的渲染页面")
             self._page = pages[0]
             self._cdp = await self._page.context.new_cdp_session(self._page)
+            await self._enable_focus_emulation()
         except Exception:
             await self.close()
             raise

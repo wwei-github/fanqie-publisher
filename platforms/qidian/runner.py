@@ -84,6 +84,9 @@ def _longest_common_prefix_len(a: str, b: str) -> int:
     return i
 
 
+_MAX_LOCAL_HEAL_CHARS = 35
+
+
 def _chapter_label(job: ChapterJob) -> str:
     if job.chapter_num:
         return str(job.chapter_num)
@@ -145,7 +148,7 @@ class QidianRunner:
         k = _longest_common_prefix_len(actual, expected_prefix)
         del_n = len(actual) - k
         add_tail = expected_prefix[k:]
-        if del_n > 15 or len(add_tail) > 15:
+        if del_n > _MAX_LOCAL_HEAL_CHARS or len(add_tail) > _MAX_LOCAL_HEAL_CHARS:
             raise QidianDriverError(
                 f"正文回读偏差过大（需回退 {del_n} 字、补齐 {len(add_tail)} 字），已中止以防发出错稿"
             )
@@ -376,11 +379,19 @@ class QidianRunner:
                             typer = HumanTyper(self.driver.cdp, self.typing_cfg)
 
                             async def _on_para(typed_n, expected_prefix, prog):
+                                nonlocal draft_id
                                 try:
                                     await self._heal_body_tail(expected_prefix)
                                 except QidianDriverError:
                                     heal_failures["count"] += 1
                                     raise
+                                if not draft_id and hasattr(self.driver, "current_draft_id"):
+                                    try:
+                                        cur_did = self.driver.current_draft_id() or ""
+                                    except Exception:
+                                        cur_did = ""
+                                    if cur_did:
+                                        draft_id = cur_did
                                 cur_cp = QidianCheckpoint(
                                     book_id=str(book_id),
                                     volume=str(volume),
