@@ -822,12 +822,27 @@ class PlaywrightQidianDriverBase(QidianDriver):
     async def focus_body(self, to_end: bool = True) -> None:
         fr = await self._get_body_frame()
         if fr is not None:
-            try:
-                if_loc = await self._first_visible(self.selectors.body_iframe_selectors, timeout_ms=2000)
-                if if_loc is not None:
-                    await if_loc.click()
-            except Exception:
-                pass
+            if self._page is not None:
+                try:
+                    already_focused = await self._page.evaluate(
+                        """(sels) => {
+                            const ae = document.activeElement;
+                            if (!ae || ae.tagName !== 'IFRAME') return false;
+                            if (ae.name === 'mce_0_ifr') return true;
+                            return sels.some((s) => { try { return ae.matches(s); } catch (e) { return false; } });
+                        }""",
+                        list(self.selectors.body_iframe_selectors),
+                    )
+                except Exception:
+                    already_focused = False
+                if not already_focused:
+                    try:
+                        if_loc = await self._first_visible(self.selectors.body_iframe_selectors, timeout_ms=2000)
+                        if if_loc is not None:
+                            await if_loc.click()
+                            await asyncio.sleep(0.05)
+                    except Exception:
+                        pass
             await fr.evaluate(
                 """(toEnd) => {
                     const el = document.querySelector('body#tinymce[contenteditable="true"]') || document.body;

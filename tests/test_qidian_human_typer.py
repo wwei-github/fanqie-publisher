@@ -200,6 +200,18 @@ async def run_all():
           ed6.enter_events)
     check("两段结果精准匹配", ed6.buffer == "第一段\n第二段")
 
+    print("== 测试 7：ime_mode='direct' 逐字直插上屏，不发 imeSetComposition 避免纠偏二次拼漏 ==")
+    ed7 = FakeCDPEditor()
+    typer7 = HumanTyper(
+        ed7,
+        TypingConfig(wpm_min=90, wpm_max=130, typo_rate=0.0, ime_mode="direct", enable_long_pauses=False, time_scale=0.0),
+    )
+    direct_sample = "原本薄薄的晨雾不但没随着日头升高散去。"
+    res7 = await typer7.type_text(direct_sample, is_title=True)
+    check("direct 模式全文精确直插", ed7.buffer == direct_sample and res7.typed_chars == len(direct_sample))
+    check("direct 模式零 imeSetComposition 事件", ed7.ime_composition_count == 0, ed7.ime_composition_count)
+    check("direct 模式仍保留逐字耗时模拟", res7.simulated_seconds > 2.0, res7.simulated_seconds)
+
 
 asyncio.run(run_all())
 

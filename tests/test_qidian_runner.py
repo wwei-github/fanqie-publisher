@@ -90,6 +90,7 @@ class MockQidianDriver(QidianDriver):
         self.corrupt_body_on_open = False
         self.inject_pinyin_leak_once = ()
         self.auto_draft_id = ""
+        self.swallow_backspace_once = 0
         self.submit_evidence = QidianSubmitEvidence(
             ok=True, api_confirmed=True, state_confirmed=True, chapter_id="c1"
         )
@@ -131,6 +132,9 @@ class MockQidianDriver(QidianDriver):
         if self.focus_target == "title":
             self.title = self.title[:-1]
         else:
+            if self.swallow_backspace_once > 0:
+                self.swallow_backspace_once -= 1
+                return
             self.body = self.body[:-1]
 
     async def connect(self) -> None:
@@ -485,6 +489,29 @@ async def run_all():
         check("大段内容不一致草稿触发conflict安全中止不覆盖",
               not res13_bad.ok and res13_bad.status == "conflict" and drv13_bad.publish_calls == 0,
               res13_bad.summary)
+
+        print("== 测试 14：纠偏首轮被吞 2 次 Backspace 仍自动重试对齐并精确发布 ==")
+        drv14 = MockQidianDriver()
+        drv14.inject_pinyin_leak_once = ("暗账。", "xy")
+        drv14.swallow_backspace_once = 2
+        job14 = ChapterJob(
+            file="038_第三十八章 南下的船.md",
+            chapter_num="38",
+            title="第三十八章 南下的船",
+            body="黑漆暗账。白日里他们光顾着核对前面十七名苦力的去向和银钱账目。",
+        )
+        runner14 = QidianRunner(
+            drv14,
+            TypingConfig(typo_rate=0.0, seed=14, time_scale=0.0),
+            checkpoint_store=CheckpointStore(tmp_dir / "cp14.json"),
+            sleep_inhibitor_factory=FakeSleepInhibitor,
+        )
+        res14 = await runner14.run_batch(
+            book_id="b1", volume="正文卷", chapters=[job14], mode="publish",
+        )
+        check("首轮吞掉2次Backspace仍自动对齐并完成发布",
+              res14.ok and res14.success == 1 and normalize_text(drv14.body) == job14.body,
+              res14.summary)
 
 
 asyncio.run(run_all())

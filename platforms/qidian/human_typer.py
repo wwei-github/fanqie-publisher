@@ -353,7 +353,12 @@ class HumanTyper:
         is_paused,
         is_cancelled,
     ) -> tuple[float, bool]:
-        """用 IME 组合 + insertText 上屏单个汉字。"""
+        """用 IME 组合 + insertText 上屏单个汉字（ime_mode='direct' 时跳过组词直接逐字上屏）。"""
+        if self.config.ime_mode == "direct":
+            dt, cancelled = await self._sleep(core_s, is_paused, is_cancelled)
+            await self.cdp.send("Input.insertText", {"text": ch})
+            return dt, cancelled
+
         letters = char_to_pinyin(ch)
         sim = 0.0
         key_count = len(letters) + (2 if typo_a else 0)

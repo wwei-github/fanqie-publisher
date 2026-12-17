@@ -1883,7 +1883,7 @@ class Api:
             result = _jsonable({
                 "ok": batch_res.ok,
                 "status": batch_res.status,
-                "error": None if batch_res.ok else batch_res.summary,
+                "error": None if (batch_res.ok or batch_res.success > 0) else batch_res.summary,
                 "success": batch_res.success,
                 "failed": batch_res.failed,
                 "skipped": batch_res.skipped,

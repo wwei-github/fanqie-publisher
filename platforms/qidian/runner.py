@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """起点全流程批量发布编排器：断点续打、段级纠偏、防休眠与两道防线对账。"""
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
 import re
@@ -159,48 +160,79 @@ class QidianRunner:
                 },
             )
 
-    async def _heal_body_tail(self, expected_prefix: str) -> str:
-        """读取编辑器当前正文并对比期望前缀，允许末尾小偏差局部纠偏。"""
-        actual = normalize_text(await self.driver.read_body())
-        if actual == expected_prefix:
-            return actual
-
-        k = longest_common_prefix_len(actual, expected_prefix)
-        del_n = len(actual) - k
-        add_tail = expected_prefix[k:]
-        if del_n > _MAX_LOCAL_HEAL_CHARS or len(add_tail) > _MAX_LOCAL_HEAL_CHARS:
-            raise QidianDriverError(
-                f"正文回读偏差过大（需回退 {del_n} 字、补齐 {len(add_tail)} 字），已中止以防发出错稿"
-            )
-
-        await self.driver.focus_body(to_end=True)
-        for _ in range(del_n):
+    async def _send_backspaces(self, count: int) -> None:
+        pace_s = 0.02 if self.typing_cfg.time_scale > 0 else 0.0
+        for _ in range(max(0, count)):
             await self._send_backspace_cdp()
-        if add_tail:
-            heal_cfg = TypingConfig(
-                wpm_min=self.typing_cfg.wpm_min,
-                wpm_max=self.typing_cfg.wpm_max,
-                typo_rate=0.0,
-                enable_long_pauses=False,
-                time_scale=self.typing_cfg.time_scale,
-            )
-            heal_typer = HumanTyper(self.driver.cdp, heal_cfg)
-            await heal_typer.type_text(add_tail, is_title=True)
+            if pace_s > 0:
+                await asyncio.sleep(pace_s)
 
-        actual2 = normalize_text(await self.driver.read_body())
-        if actual2 != expected_prefix:
-            raise QidianDriverError(
-                f"正文局部纠偏后仍不一致（实读 {len(actual2)} 字，预期 {len(expected_prefix)} 字）"
-            )
-        return actual2
+    async def _backspace_to_prefix(self, expected_prefix: str, trim_n: int) -> str:
+        """聚焦末尾退格并验证结果；若因编辑器吞键导致仍多出字符则补退一轮。"""
+        if trim_n > 0:
+            await self.driver.focus_body(to_end=True)
+            await self._send_backspaces(trim_n)
+        after_del = normalize_text(await self.driver.read_body())
+        extra = len(after_del) - len(expected_prefix)
+        if 0 < extra <= _MAX_LOCAL_HEAL_CHARS:
+            await self.driver.focus_body(to_end=True)
+            await self._send_backspaces(extra)
+            after_del = normalize_text(await self.driver.read_body())
+        return after_del
+
+    async def _heal_body_tail(self, expected_prefix: str, *, max_attempts: int = 3) -> str:
+        """读取编辑器当前正文并对比期望前缀，允许末尾小偏差局部纠偏（含退格校验与重试）。"""
+        actual2 = ""
+        for attempt in range(max(1, int(max_attempts))):
+            actual = normalize_text(await self.driver.read_body())
+            if actual == expected_prefix:
+                return actual
+
+            k = longest_common_prefix_len(actual, expected_prefix)
+            del_n = len(actual) - k
+            add_tail = expected_prefix[k:]
+            if del_n > _MAX_LOCAL_HEAL_CHARS or len(add_tail) > _MAX_LOCAL_HEAL_CHARS:
+                raise QidianDriverError(
+                    f"正文回读偏差过大（需回退 {del_n} 字、补齐 {len(add_tail)} 字），已中止以防发出错稿"
+                )
+
+            if del_n > 0:
+                after_del = await self._backspace_to_prefix(expected_prefix[:k], del_n)
+                k2 = longest_common_prefix_len(after_del, expected_prefix)
+                if after_del != expected_prefix[:k2]:
+                    # 退格后仍残留未清理的脏前缀：进入下一轮先继续回删再补字，避免脏字夹在中间
+                    actual2 = after_del
+                    if attempt < max_attempts - 1:
+                        continue
+                    break
+                add_tail = expected_prefix[k2:]
+
+            if add_tail:
+                heal_cfg = TypingConfig(
+                    wpm_min=self.typing_cfg.wpm_min,
+                    wpm_max=self.typing_cfg.wpm_max,
+                    typo_rate=0.0,
+                    ime_mode="direct",
+                    enable_long_pauses=False,
+                    time_scale=self.typing_cfg.time_scale,
+                )
+                heal_typer = HumanTyper(self.driver.cdp, heal_cfg)
+                await heal_typer.type_text(add_tail, is_title=True)
+
+            actual2 = normalize_text(await self.driver.read_body())
+            if actual2 == expected_prefix:
+                return actual2
+
+        fu.logger.warning(
+            f"  正文纠偏失败详情: actual_tail={actual2[-25:]!r}, expected_tail={expected_prefix[-25:]!r}"
+        )
+        raise QidianDriverError(
+            f"正文局部纠偏后仍不一致（实读 {len(actual2)} 字，预期 {len(expected_prefix)} 字）"
+        )
 
     async def _trim_draft_tail(self, expected_prefix: str, trim_n: int) -> bool:
         """回删草稿末尾异常残留字并回读校验是否 100% 回到预期前缀。"""
-        if trim_n > 0:
-            await self.driver.focus_body(to_end=True)
-            for _ in range(trim_n):
-                await self._send_backspace_cdp()
-        actual = normalize_text(await self.driver.read_body())
+        actual = await self._backspace_to_prefix(expected_prefix, trim_n)
         return actual == expected_prefix
 
     async def _type_title_verified(self, title: str) -> None:
