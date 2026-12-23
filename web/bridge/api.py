@@ -49,6 +49,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import fanqie_upload as fu  # noqa: E402
+import platforms.qidian as qd  # noqa: E402
+from platforms.qidian.cli import attach_qidian_schedule, load_qidian_chapters  # noqa: E402
 
 # 事件环形缓冲上限。台账要给刷新页面后补看用，但长任务（remap 可跑两小时）
 # 的日志能到几万行；留 5000 条足够覆盖「切回来接着看」，再多只是吃内存。
@@ -314,6 +316,11 @@ class Api:
         self._login = None
         self._login_wait: threading.Event | None = None
         self._login_cancel = False
+        self._qidian_runner = None
+        self._qidian_login_wait: threading.Event | None = None
+        self._qidian_login_done: threading.Event | None = None
+        self._qidian_login_cancel = False
+        self._qidian_probe_cache: dict | None = None
         LogBridge(self.bus).attach()
         self._patch_alert()
 
@@ -403,7 +410,25 @@ class Api:
             "modeLabels": fu.MODE_LABELS,
             "perDayMin": fu.PER_DAY_MIN,
             "perDayMax": fu.PER_DAY_MAX,
+            "qidian": self._qidian_state(cfg, gui_state),
         })
+
+    def _qidian_state(self, cfg: dict, gui_state: dict) -> dict:
+        qcfg = qd.normalize_qidian_config(cfg.get("qidian"))
+        q_accounts = qd.scan_qidian_accounts()
+        q_cur = str(gui_state.get("qidian_account", "") or "")
+        if q_cur and q_cur not in q_accounts:
+            q_cur = ""
+        cp = qd.CheckpointStore().load()
+        return {
+            "config": qcfg,
+            "accounts": q_accounts,
+            "currentAccount": q_cur,
+            "loggedIn": qd.qidian_auth_path(q_cur).exists(),
+            "modeSpec": [[k, list(v)] for k, v in qd.QIDIAN_MODE_SPEC],
+            "vocab": qd.QIDIAN_VOCAB,
+            "checkpoint": cp.to_dict() if cp is not None else None,
+        }
 
     def switch_account(self, name: str):
         """切换账号：复制命名会话为当前会话。"""
@@ -1176,10 +1201,15 @@ class Api:
     def cancel_run(self):
         with self._lock:
             running = bool(self._job and self._job.get("running"))
+            qrunner = self._qidian_runner
         if not running:
             return {"ok": False, "error": "当前没有运行中的任务"}
         self._cancel.set()
-        self._log("已请求停止，将在当前章节结束后停下")
+        if qrunner is not None:
+            qrunner.request_stop()
+            self._log("已请求停止起点任务，将在当前字完成后保存草稿并停下")
+        else:
+            self._log("已请求停止，将在当前章节结束后停下")
         return {"ok": True}
 
     def job_status(self):
@@ -1571,6 +1601,304 @@ class Api:
                 }
             finally:
                 await fu.close_browser_safely(browser)
+
+    # ---- 起点「作家助手」薄桥接 -----------------------------------------
+
+    def qidian_save_config(self, patch: dict):
+        """规范化并持久化起点配置到 config.json['qidian']。"""
+        cfg = fu.load_config()
+        merged = dict(cfg.get("qidian") or {})
+        merged.update(patch or {})
+        norm = qd.normalize_qidian_config(merged)
+        cfg["qidian"] = norm
+        _atomic_write_json(fu.CONFIG_FILE, cfg)
+        return {"ok": True, "config": norm}
+
+    def qidian_probe(self, app_path: str = "", port: int = 9223):
+        """探测本机起点桌面客户端及 CDP 可用性。"""
+        async def _go():
+            return await qd.probe_qidian_desktop(
+                app_path=str(app_path or ""),
+                port=int(port or 9223),
+                timeout_s=5.0,
+            )
+
+        res = _jsonable(_call_async(self, _go()))
+        self._qidian_probe_cache = res
+        return res
+
+    async def _resolve_qidian_probe(self, qcfg: dict):
+        if qcfg.get("driver") != "auto":
+            return None
+        if self._qidian_probe_cache is not None:
+            return self._qidian_probe_cache
+        rep = await qd.probe_qidian_desktop(
+            app_path=qcfg["app_path"], port=qcfg["cdp_port"], timeout_s=4.0
+        )
+        self._qidian_probe_cache = rep
+        return rep
+
+    def _effective_qidian_account(self, account: str = "") -> str:
+        acc = (account or "").strip()
+        if acc:
+            return acc
+        st = _read_json_file(fu.GUI_STATE_FILE)
+        saved = str(st.get("qidian_account") or "").strip()
+        if saved and qd.qidian_auth_path(saved).exists():
+            return saved
+        return ""
+
+    def qidian_clear_checkpoint(self):
+        """清空起点断点台账 .qidian_checkpoint.json。"""
+        qd.CheckpointStore().clear()
+        return {"ok": True}
+
+    def qidian_start_login(self, account: str = "", driver: str = "auto"):
+        """打开起点窗口等待人工登录，用户点「登录完成」后保存会话。"""
+        if self._qidian_login_wait is not None:
+            return {"ok": False, "error": "起点登录窗口已打开"}
+        ev = threading.Event()
+        done_ev = threading.Event()
+        self._qidian_login_wait = ev
+        self._qidian_login_done = done_ev
+        self._qidian_login_cancel = False
+
+        async def _login_flow():
+            cfg = fu.load_config()
+            qcfg = qd.normalize_qidian_config(cfg.get("qidian"))
+            qcfg["driver"] = driver or qcfg["driver"]
+            qcfg["headless"] = False
+            probe_rep = await self._resolve_qidian_probe(qcfg)
+            drv = qd.create_qidian_driver(qcfg, account=account or "", probe_report=probe_rep)
+            await drv.connect()
+            try:
+                while not ev.is_set() and not self._qidian_login_cancel:
+                    await asyncio.sleep(0.2)
+                if not self._qidian_login_cancel and hasattr(drv, "save_auth"):
+                    await drv.save_auth()
+                    st = _read_json_file(fu.GUI_STATE_FILE)
+                    st["qidian_account"] = (account or "").strip()
+                    _atomic_write_json(fu.GUI_STATE_FILE, st)
+            finally:
+                try:
+                    await drv.close()
+                finally:
+                    self._qidian_login_wait = None
+                    done_ev.set()
+
+        self._submit(_login_flow())
+        return {"ok": True}
+
+    def qidian_finish_login(self):
+        if self._qidian_login_wait is None:
+            return {"ok": False, "error": "当前没有进行中的起点登录"}
+        done_ev = self._qidian_login_done
+        self._qidian_login_wait.set()
+        if done_ev is not None:
+            done_ev.wait(timeout=6.0)
+        return {"ok": True}
+
+    def qidian_cancel_login(self):
+        self._qidian_login_cancel = True
+        if self._qidian_login_wait is not None:
+            self._qidian_login_wait.set()
+        return {"ok": True}
+
+    def qidian_refresh_books(self, account: str = "", driver: str = "auto"):
+        """拉取起点账号作品列表。"""
+        eff_account = self._effective_qidian_account(account)
+
+        async def _go():
+            cfg = fu.load_config()
+            qcfg = qd.normalize_qidian_config(cfg.get("qidian"))
+            if driver:
+                qcfg["driver"] = driver
+            probe_rep = await self._resolve_qidian_probe(qcfg)
+            # 拉取作品列表走静默后台，避免每次刷新闪出一个浏览器窗口
+            if qcfg["driver"] == "web" or (
+                qcfg["driver"] == "auto" and not (probe_rep and probe_rep.get("cdp_ok"))
+            ):
+                qcfg["headless"] = True
+            drv = qd.create_qidian_driver(qcfg, account=eff_account, probe_report=probe_rep)
+            await drv.connect()
+            try:
+                books = await drv.list_books()
+                if hasattr(drv, "save_auth"):
+                    await drv.save_auth()
+                return {
+                    "ok": True,
+                    "books": [
+                        {
+                            "bookId": b.book_id,
+                            "name": b.name,
+                            "status": b.status,
+                            "volumes": list(b.volumes),
+                        }
+                        for b in books
+                    ],
+                }
+            except (qd.QidianAuthRequiredError, qd.QidianCaptchaBlockedError) as e:
+                return {"ok": False, "sessionExpired": True, "error": str(e)}
+            finally:
+                await drv.close()
+
+        try:
+            return _jsonable(_call_async(self, _go()))
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def qidian_start_run(self, params: dict):
+        """在后台启动起点拟人逐字批量投稿任务。"""
+        with self._lock:
+            if self._job and self._job.get("running"):
+                return {"ok": False, "error": "已有任务在运行"}
+            self._cancel.clear()
+            job_id = int(time.time() * 1000)
+            self._job = {"id": job_id, "running": True, "mode": "qidian_" + str(params.get("mode") or "draft")}
+        fut = self._submit(self._run_qidian_impl(job_id, params))
+        fut.add_done_callback(lambda f: self._on_job_done(job_id, f))
+        return {"ok": True, "jobId": job_id}
+
+    def qidian_pause_run(self):
+        with self._lock:
+            qr = self._qidian_runner
+        if qr is None:
+            return {"ok": False, "error": "当前没有运行中的起点任务"}
+        qr.pause()
+        self._log("已暂停起点逐字输入")
+        return {"ok": True}
+
+    def qidian_resume_run(self):
+        with self._lock:
+            qr = self._qidian_runner
+        if qr is None:
+            return {"ok": False, "error": "当前没有运行中的起点任务"}
+        qr.resume()
+        self._log("已恢复起点逐字输入")
+        return {"ok": True}
+
+    def qidian_stop_run(self):
+        with self._lock:
+            qr = self._qidian_runner
+        if qr is None:
+            return {"ok": False, "error": "当前没有运行中的起点任务"}
+        self._cancel.set()
+        qr.request_stop()
+        self._log("已请求停止并保存草稿")
+        return {"ok": True}
+
+    async def _run_qidian_impl(self, job_id: int, params: dict):
+        try:
+            directory = Path(str(params.get("directory") or "")).expanduser()
+            if not params.get("directory") or not directory.is_dir():
+                res = {"ok": False, "error": "章节目录不存在或不可读"}
+                self.bus.push("result", jobId=job_id, **res)
+                return res
+
+            jobs, probs = load_qidian_chapters(
+                directory,
+                volume_files=bool(params.get("volume_files")),
+                volume_name=str(params.get("volume") or ""),
+                unique_titles=bool(params.get("unique_titles")),
+                chapters_spec=str(params.get("chapters") or ""),
+                modified_after=str(params.get("after") or ""),
+                modified_before=str(params.get("before") or ""),
+            )
+            for pr in probs:
+                self._log(pr, level="warning")
+            if not jobs:
+                res = {"ok": False, "error": "没有匹配到可投稿的章节"}
+                self.bus.push("result", jobId=job_id, **res)
+                return res
+
+            mode = str(params.get("mode") or "draft")
+            if mode == "schedule":
+                attach_qidian_schedule(
+                    jobs,
+                    schedule_date=str(params.get("startDate") or ""),
+                    times=str(params.get("times") or "08:00"),
+                    per_day=int(params.get("perDay") or 1),
+                )
+
+            cfg = fu.load_config()
+            qcfg = qd.normalize_qidian_config(cfg.get("qidian"))
+            if params.get("qidianConfig"):
+                qcfg = qd.normalize_qidian_config({**qcfg, **params["qidianConfig"]})
+
+            probe_rep = await self._resolve_qidian_probe(qcfg)
+            eff_account = self._effective_qidian_account(str(params.get("account") or ""))
+
+            driver = qd.create_qidian_driver(
+                qcfg,
+                account=eff_account,
+                probe_report=probe_rep,
+            )
+            typing_cfg = qd.TypingConfig(
+                wpm_min=qcfg["wpm_min"],
+                wpm_max=qcfg["wpm_max"],
+                typo_rate=qcfg["typo_rate"],
+                ime_mode=qcfg["ime_mode"],
+            )
+            runner = qd.QidianRunner(
+                driver,
+                typing_cfg,
+                prevent_sleep=qcfg["prevent_sleep"],
+                max_retries=cfg.get("max_retries", 2),
+            )
+            with self._lock:
+                self._qidian_runner = runner
+
+            def on_batch(done, total):
+                self.bus.push("progress", scope="batch", done=done, total=total)
+
+            def on_typing(prog):
+                self.bus.push(
+                    "progress",
+                    scope="typing",
+                    done=prog.typed_chars,
+                    total=prog.total_chars,
+                    liveWpm=round(prog.live_wpm, 1),
+                    etaSeconds=round(prog.eta_seconds, 1),
+                )
+
+            def on_ev(level, msg):
+                self._log(msg, level=level)
+
+            try:
+                batch_res = await runner.run_batch(
+                    book_id=str(params.get("bookId") or ""),
+                    volume=str(params.get("volume") or ""),
+                    chapters=jobs,
+                    mode=mode,
+                    resume_policy=str(params.get("resumePolicy") or "ask"),
+                    is_cancelled=self._cancel.is_set,
+                    on_batch_progress=on_batch,
+                    on_typing_progress=on_typing,
+                    on_event=on_ev,
+                )
+            finally:
+                with self._lock:
+                    self._qidian_runner = None
+
+            result = _jsonable({
+                "ok": batch_res.ok,
+                "status": batch_res.status,
+                "error": None if (batch_res.ok or batch_res.success > 0) else batch_res.summary,
+                "success": batch_res.success,
+                "failed": batch_res.failed,
+                "skipped": batch_res.skipped,
+                "total": batch_res.total,
+                "summary": batch_res.summary,
+                "failList": batch_res.fail_list,
+                "failHint": batch_res.fail_hint,
+                "reconcileMissing": batch_res.reconcile_missing,
+                "conflictDetail": batch_res.conflict_detail,
+            })
+        except Exception as e:
+            fu.logger.exception("起点任务异常")
+            result = {"ok": False, "error": str(e)}
+        self.bus.push("result", jobId=job_id, **result)
+        return result
 
 
 def _numbered(fail_list):

@@ -51,6 +51,81 @@ export interface GuiState {
   [key: string]: unknown;
 }
 
+export type Platform = 'fanqie' | 'qidian';
+
+export type QidianMode = 'draft' | 'publish' | 'schedule';
+
+export interface QidianConfig {
+  driver: 'auto' | 'electron' | 'web';
+  app_path: string;
+  cdp_port: number;
+  wpm_min: number;
+  wpm_max: number;
+  typo_rate: number;
+  ime_mode: 'char' | 'word_mix';
+  prevent_sleep: boolean;
+  headless: boolean;
+}
+
+export interface QidianVocab {
+  platformFanqie: string;
+  platformQidian: string;
+  driverElectron: string;
+  driverWeb: string;
+  driverUnknown: string;
+  btnProbe: string;
+  btnPause: string;
+  btnResume: string;
+  btnStopSave: string;
+  btnResumeCheckpoint: string;
+  btnDiscardCheckpoint: string;
+  tipHumanTyping: string;
+  tipTypoRate: string;
+  tipPreventSleep: string;
+  sectionHelp: Record<string, string>;
+}
+
+export interface QidianCheckpointInfo {
+  book_id: string;
+  volume: string;
+  file: string;
+  chapter_num: string | null;
+  title: string;
+  draft_id: string;
+  typed_chars: number;
+  text_sha256: string;
+  driver_mode: string;
+  updated_at: string;
+}
+
+export interface QidianProbeReport {
+  platform: string;
+  port: number;
+  candidates: string[];
+  launched_app: string;
+  already_listening: boolean;
+  cdp_ok: boolean;
+  recommended_driver: 'electron' | 'web';
+  reason: string;
+}
+
+export interface QidianState {
+  config: QidianConfig;
+  accounts: string[];
+  currentAccount: string;
+  loggedIn: boolean;
+  modeSpec: [QidianMode, [string, string]][];
+  vocab: QidianVocab;
+  checkpoint: QidianCheckpointInfo | null;
+}
+
+export interface TypingStatus {
+  done: number;
+  total: number;
+  liveWpm: number;
+  etaSeconds: number;
+}
+
 export interface AppState {
   config: AppConfig;
   guiState: GuiState;
@@ -63,6 +138,7 @@ export interface AppState {
   modeLabels: Record<string, string>;
   perDayMin: number;
   perDayMax: number;
+  qidian: QidianState;
 }
 
 export interface Book {
@@ -210,6 +286,8 @@ export interface BusEvent {
   scope?: string;
   done?: number;
   total?: number;
+  liveWpm?: number;
+  etaSeconds?: number;
   count?: number;
   title?: string;
   [key: string]: unknown;

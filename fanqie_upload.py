@@ -1282,13 +1282,22 @@ def parse_md_file(fp: Path) -> tuple:
     heading = None      # 原始 # 标题
     content_start = 0
 
-    # 标题只认首行的 "# "（text 读入时已 strip，首行即首个非空行）。
-    # 不能扫全文找第一个 "# "：正文中部的 "# 场景X" 会被当成标题，
-    # 且它之前的全部正文被静默丢弃——发布出去的章节缺前半截。
+    # 标题只认首行（text 读入时已 strip，首行即首个非空行）：
+    # - 1~6 级 Markdown 标题（# / ## / ### ...，2026-12 实测大量稿件首行用 ## 第三十六章 标题）
+    # - 或短独立纯文本「第X章 ...」行（无 # 号，限定 <=50 字且无句末标点以免误删叙事首句）
+    # 仍然绝不扫全文找标题：正文中部的 "# 场景X" 必须留在正文里，否则它之前的内容会被静默丢弃。
     if lines:
         first = lines[0].strip()
-        if first.startswith("# "):
-            heading = first[2:].strip()
+        m_md = re.match(r"^#{1,6}\s+(.+)$", first)
+        if m_md:
+            heading = m_md.group(1).strip()
+            content_start = 1
+        elif (
+            len(first) <= 50
+            and not any(p in first for p in "。！？…")
+            and re.match(r"^第\s*[\d零一二三四五六七八九十百千万两]+\s*[章回节话](?:$|\s|[:：\-—])", first)
+        ):
+            heading = first
             content_start = 1
 
     content = "\n".join(lines[content_start:]).strip()
@@ -8959,6 +8968,10 @@ def main():
     rs.add_argument("--all-volumes", action="store_true",
                     help="合并所有卷一起排（不加则只排当前卷）")
 
+    # qidian: 起点「作家助手」拟人逐字投稿子命令组
+    from platforms.qidian.cli import dispatch_qidian_command, register_qidian_subparser
+    qd = register_qidian_subparser(sub)
+
     args = parser.parse_args()
     setup_logging(LOG_FILE)
 
@@ -8994,6 +9007,8 @@ def main():
         sys.exit(asyncio.run(cmd_volume_update(args)))
     elif args.command == "reschedule":
         asyncio.run(cmd_reschedule_cli(args))
+    elif args.command == "qidian":
+        sys.exit(dispatch_qidian_command(args, qd))
     else:
         parser.print_help()
 
