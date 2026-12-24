@@ -43,6 +43,8 @@ try:
         wait_book_list_ready, describe_book_page,
         RENAME_RETRIES, RENAME_BACKOFF_S,
         fetch_draft_list, compress_chapter_nums,
+        filter_already_uploaded, skipped_existing_message,
+        SnapshotUnavailable, NOTHING_TO_UPLOAD,
         volume_count,
         log_fail_list, _load_tool_module,
         create_context, save_auth, close_browser_safely, goto_with_login_retry,
@@ -4397,6 +4399,7 @@ class FanqieGUI:
             msg += f"\n分卷: {target_volume}"
         if schedule:
             msg += f"\n排期: {schedule[0][0]} ~ {schedule[-1][0]}"
+        msg += "\n\n平台上已有的章（存草稿时含草稿箱里的）会自动跳过，不重复发布。"
         if not self._ask_yes_no("确认上传", msg):
             return
 
@@ -4405,6 +4408,8 @@ class FanqieGUI:
 
         # 无头开关在主线程读取（Tk 变量不能在事件循环线程里取）
         hl = self.headless_var.get()
+        is_draft_mode = (mode == "draft")
+
         async def task():
             try:
                 url = NEW_CHAPTER_URL_TPL.format(book_id=book_id)
@@ -4425,11 +4430,41 @@ class FanqieGUI:
                         self._after(0, self._upload_done, 0, 0)
                         return
 
+                    # 上传前过滤：平台上（存草稿还要加草稿箱）已有的章不再重发。
+                    # 判定在核心（filter_already_uploaded），CLI / Web 是同一份。
+                    # 取不到平台现状就**中止**——当成「什么都没有」全发一遍，
+                    # 等于重跑一次多出一整套重复章节，而新建章只能追加到卷尾。
+                    try:
+                        parsed_f, schedule_f, skipped, keep_idx = (
+                            await filter_already_uploaded(
+                                book_id, parsed, is_draft=is_draft_mode,
+                                schedule=schedule, page=page))
+                    except SnapshotUnavailable as e:
+                        logger.error(
+                            f"无法确认哪些章已经在平台上，已中止（不重发是硬约束）：{e}")
+                        await close_browser_safely(browser)
+                        self._after(0, self._upload_done, 0, 0)
+                        return
+                    if skipped:
+                        line = skipped_existing_message(
+                            skipped, is_draft=is_draft_mode)
+                        if line:
+                            logger.info(line)
+                        logger.info(f"这一批：本地 {len(parsed)} 章，"
+                                    f"需上传 {len(parsed_f)} 章")
+                        # 进度条按真正要发的章数走，别让用户等着一根走不满的条
+                        self._after(0, self._update_progress_total, len(parsed_f))
+                    if not parsed_f:
+                        logger.info(NOTHING_TO_UPLOAD)
+                        await close_browser_safely(browser)
+                        self._after(0, self._upload_done, 0, 0)
+                        return
+
                     # 批次循环与收尾对账在共用执行器里（CLI 同一份实现），
                     # GUI 只注入取消检查与进度回调。
                     success, failed, fail_list = await run_creation_batch(
-                        page, parsed, url, book_id=book_id,
-                        schedule=schedule, is_draft=(mode == "draft"),
+                        page, parsed_f, url, book_id=book_id,
+                        schedule=schedule_f, is_draft=is_draft_mode,
                         use_ai=use_ai,
                         max_retries=self._cfg.get("max_retries", 2),
                         delay=delay,
@@ -4461,6 +4496,16 @@ class FanqieGUI:
     def _update_progress(self, current, total):
         self.progress["value"] = current
         self.lbl_progress.configure(text=f"{current}/{total}")
+
+    def _update_progress_total(self, total):
+        """开跑前按**真正要发的章数**重设进度条上限。
+
+        `_begin_task` 按预览里的章数设了 maximum；平台已有的章会被开跑前
+        剔掉，不改这个上限的话进度条永远差一截走不满，看起来像没传完。
+        """
+        self.progress["value"] = 0
+        self.progress["maximum"] = max(int(total), 1)
+        self.lbl_progress.configure(text=f"0/{int(total)}")
 
     def _upload_done(self, success, failed):
         auto = self._auto_run_pending

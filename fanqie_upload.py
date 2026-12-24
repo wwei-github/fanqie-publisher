@@ -5072,6 +5072,114 @@ def find_missing_after_batch(items, claimed_nums):
     return sorted(n for n in claimed_nums if n is not None and n not in present)
 
 
+# ---------------------------------------------------------------------------
+# 上传前过滤：本地这一批里，平台上已经有的章不再重发
+#
+# 2026-12 用户要求：「立即发布和存草稿，对于已经发布过和已经存过草稿的章节
+# 自动过滤掉」。
+#
+# 背景是这个工具最容易踩的一类事故：同一批文件重跑一次，就多出一整套重复的章。
+# 新建章只能追加到卷尾，重复发出去的是**新的位置**，不是覆盖原来那章——读者
+# 会看到同一章出现两次，而且 3 天移动窗口一过连删都删不掉。所以重跑必须是
+# 幂等的：平台（或草稿箱）里已经有第 N 章，就跳过它。
+#
+# 判据只有一条：**标题里的章号**（chapter_title_num）。章号在番茄只是标题文本，
+# 但它同时是「这一章是哪一章」的唯一可比键——与 find_missing_after_batch、
+# reconcile_after_batch 的口径完全一致。不拿标题全文比：用户改了标题再重跑，
+# 那是同一章的新版本，不该因此重复建一章。
+# ---------------------------------------------------------------------------
+PUBLISHED_SKIP_LINE = "已在平台上（已发布或排期中），跳过 {n} 章"
+DRAFT_SKIP_LINE = "草稿箱里已有，跳过 {n} 章"
+NOTHING_TO_UPLOAD = "本地章节都已经在平台上了，没有要上传的。"
+
+
+class SnapshotUnavailable(RuntimeError):
+    """取不到平台现状 → 无法判断哪些章已经发过。
+
+    单独一个异常类型是为了让调用方能**中止整批**而不是「当成平台上什么都没有
+    全发一遍」。这两者的区别就是重跑一次多出一整套重复章节：平台限流、
+    会话过期都会走到这里，而「这次问不出来」不等于「平台确实没有」。
+    """
+
+
+def already_uploaded_nums(items, drafts=None, *, include_drafts=False) -> set:
+    """平台章节（+草稿箱）里已经存在的章号集合。**纯函数。**
+
+    items: fetch_chapter_items 的返回（全书、跨卷）。
+    drafts: fetch_draft_list 的返回；只有 include_drafts=True 时才看。
+    include_drafts: 存草稿模式为 True——**已发布的章也算「已经有了」**，
+        因为草稿的用途是把还没上线的内容先囤着；一章若已发布，再存草稿
+        只会让草稿箱里多一份注定要删的重复品。
+    """
+    nums = set()
+    for it in items or []:
+        if isinstance(it, dict):
+            nums.add(chapter_title_num(it.get("title")))
+    if include_drafts:
+        for d in drafts or []:
+            if isinstance(d, dict):
+                nums.add(chapter_title_num(d.get("title")))
+    nums.discard(None)
+    return nums
+
+
+def split_existing(parsed, schedule, existing_nums) -> tuple:
+    """把 (章节, 排期) 拆成「要发的」与「已存在的」。**纯函数。**
+
+    parsed: [(num, title, content), ...]
+    schedule: [(date, time), ...] 与 parsed 等长；None 表示这一批不排期。
+    existing_nums: already_uploaded_nums 的结果。
+
+    排期必须跟着**留下的章**一起裁剪：排期是按原始章数算出来的，跳过几章后
+    日期整体前移会让这批新章插到已排好的队列前面（新章只能追加到卷尾，读者
+    会先看到它 —— 2026-10-10 那次续排就是这么把 5 章排到别人前面的）。
+
+    返回 (kept_parsed, kept_schedule, skipped_parsed, kept_indices)。
+    最后的 kept_indices 给调用方同步裁剪与 parsed 平行的另一个列表（CLI 的
+    files、GUI 的 files）——两份列表漏删一个，后面的错误截图/失败清单就会
+    指向错的文件。
+    """
+    keep, skipped = [], []
+    keep_idx = []
+    for i, item in enumerate(parsed):
+        try:
+            n = int(item[0]) if item[0] is not None else None
+        except (TypeError, ValueError):
+            n = None
+        if n is not None and n in existing_nums:
+            skipped.append(item)
+            continue
+        keep.append(item)
+        keep_idx.append(i)
+    kept_set = set(keep_idx)
+    kept_schedule = None
+    if schedule is not None:
+        # 排期是按**留下的章**挑出来的，不是按压缩后的下标重排：被跳过的那几章
+        # 原本占着的日期/时刻不能再用来给后面的章，否则这批新章会挤进它们
+        # 留下的空档，和已排好的队列撞在一起（新章只能追加到卷尾，插队会让
+        # 读者先看到它 —— 2026-10-10 那次续排就是这么撞的）。
+        kept_schedule = [s for i, s in enumerate(schedule) if i in kept_set]
+    return keep, kept_schedule, skipped, keep_idx
+
+
+def skipped_existing_message(skipped, *, is_draft: bool) -> str:
+    """「跳过了 N 章」那句话 —— GUI / CLI / Web 共用这一份。
+
+    只列章号不摆零值：没跳过就返回空串，调用方据此决定打不打印
+    （AGENTS.md「报告里不摆零值」）。
+    """
+    nums = []
+    for item in skipped or []:
+        try:
+            nums.append(int(item[0]))
+        except (TypeError, ValueError):
+            continue
+    if not nums:
+        return ""
+    line = DRAFT_SKIP_LINE if is_draft else PUBLISHED_SKIP_LINE
+    return line.format(n=len(nums)) + "：" + compress_chapter_nums(nums)
+
+
 # 草稿接口的每页上限比章节接口低: 实测 page_count=30 可以、50 起就返回
 # code=-100「服务器开小差了」（章节接口 100 没问题）。别照抄那边的 100。
 _DRAFT_PAGE = 30
@@ -7141,6 +7249,35 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
             return
         schedule = compute_schedule(len(parsed), schedule_date, schedule_time, per_day)
 
+    # 上传前过滤：平台上（存草稿还要加上草稿箱）已有的章不再重发。
+    #
+    # 不排期也过滤。定时发布其实**更**需要它：定时那批会先占住未来的日期，
+    # 同一章排两次就是两个发布时刻、读者收到两次更新。自动接续本来只取
+    # 平台最大章号之后的章，这里是它之外的第二道保险。
+    #
+    # 取不到平台现状就**中止**（SnapshotUnavailable），不能当成「平台什么都没有」
+    # 全发一遍——新建章只能追加到卷尾，重复发出去的是新位置，删不掉。
+    is_draft_mode = not publish and not schedule
+    try:
+        parsed, schedule, skipped, keep_idx = await filter_already_uploaded(
+            book_id, parsed, is_draft=is_draft_mode, schedule=schedule)
+    except SnapshotUnavailable as e:
+        logger.error(f"无法确认哪些章已经在平台上，已中止（不重发是硬约束）：{e}")
+        return
+    if skipped:
+        before = len(parsed) + len(skipped)
+        line = skipped_existing_message(skipped, is_draft=is_draft_mode)
+        if line:
+            logger.info(line)
+        # files 与 parsed 是平行列表（下标对齐）：漏裁一个，失败截图和
+        # 「第 i 个文件」的日志就会指向错的章。
+        if len(files) == before:
+            files = [files[i] for i in keep_idx]
+        logger.info(f"这一批：本地 {before} 章，需上传 {len(parsed)} 章")
+    if not parsed:
+        logger.info(NOTHING_TO_UPLOAD)
+        return
+
     # 确定模式
     if schedule:
         validated = validate_times(schedule_time)
@@ -8275,6 +8412,74 @@ async def fetch_one_volume_chapters(book_id: str, volume_name: str):
             return chapters, None
     except RuntimeError as e:
         return None, str(e)
+
+
+async def fetch_existing_nums(book_id: str, *, include_drafts: bool = False,
+                              page=None):
+    """平台（+草稿箱）里已有的章号 —— 上传前过滤用。
+
+    返回 set[int]。**取不到就抛 SnapshotUnavailable**，绝不当成空集合：
+    「这次问不出来」不等于「平台确实没有」，当成空的后果是重跑一次多出一整套
+    重复章节（新建章只能追加到卷尾，重复的不是覆盖而是新位置）。
+
+    page: 调用方已经有页面时传进来复用，省一次浏览器启动。这条路径上传流程
+    本来就要开浏览器，再为过滤单开一个既慢又可能撞上同一个账号的并发。
+    """
+    if page is None:
+        if not AUTH_FILE.exists():
+            raise SnapshotUnavailable("尚未登录，请先运行 login")
+        try:
+            async with chapter_manage_page(book_id) as p:
+                items, _sig, _vols = await fetch_chapter_items(p, book_id)
+                drafts = []
+                if include_drafts:
+                    drafts, _total = await fetch_draft_list(p, book_id)
+        except SnapshotUnavailable:
+            raise
+        except Exception as e:
+            raise SnapshotUnavailable(f"读取平台现状失败（{e}）")
+        return already_uploaded_nums(items, drafts, include_drafts=include_drafts)
+
+    try:
+        items, _sig, _vols = await fetch_chapter_items(page, book_id)
+    except Exception as e:
+        raise SnapshotUnavailable(f"读取平台章节列表失败（{e}）")
+    drafts = []
+    if include_drafts:
+        try:
+            drafts, _total = await fetch_draft_list(page, book_id)
+        except Exception as e:
+            # 草稿箱单独抓失败：存草稿模式下这是**唯一**能判「存过没有」的来源，
+            # 拿不到就无从判断。退回只看章节列表会把「草稿箱里已有」当成没有，
+            # 于是同一章存出两份草稿。
+            raise SnapshotUnavailable(f"读取草稿箱失败（{e}）")
+    return already_uploaded_nums(items, drafts, include_drafts=include_drafts)
+
+
+async def filter_already_uploaded(book_id, parsed, *, is_draft: bool,
+                                  schedule=None, page=None):
+    """上传前把「平台上已有」的章剔掉，返回 (parsed, schedule, skipped, keep_idx)。
+
+    这是三个入口（CLI / GUI / Web）共用的**唯一一份**判定：跑一遍平台现状，
+    剔掉标题里章号已经存在的章。各写一份的下场是同一个本地目录、同一个平台
+    状态，三个入口发出去的章数不一样。
+
+    page: 已经有打开的章节管理页就传进来复用（上传流程本来就要开浏览器）；
+        不传则自己开一个。
+    schedule: 与 parsed 等长的排期；剔掉几章后必须同步裁剪，否则这批新章会
+        挤进被跳过那几章留下的日期空档（见 split_existing）。
+    keep_idx: 留下章在**原列表**里的下标，给调用方裁剪与 parsed 平行的
+        files 列表用。
+
+    取不到平台现状 → **抛 SnapshotUnavailable，绝不返回空集合**：
+    「这次问不出来」不等于「平台确实没有」，当成空就是重跑一次多出一整套
+    重复章节，而新建章只能追加到卷尾、重复的是新位置、3 天后连删都删不掉。
+    """
+    existing = await fetch_existing_nums(
+        book_id, include_drafts=is_draft, page=page)
+    if not existing:
+        return parsed, schedule, [], list(range(len(parsed)))
+    return split_existing(parsed, schedule, existing)
 
 
 async def fetch_volume_snapshot(book_id: str):

@@ -521,12 +521,21 @@ export function App() {
       // 版本。真拿不到就报数，不判断「是不是好消息」。
       const summary = res.summary
         ?? `成功 ${res.success} 章${failed ? `，失败 ${failed} 章` : ''}`;
+      // 平台已有而跳过的章：确认框说 N 章、实际发 M 章，差额必须说清，
+      // 否则用户会以为工具漏发了。措辞来自后端（核心 skipped_existing_message），
+      // 这里只负责显示。
+      const skipLine = res.skipLine || '';
       if (failed > 0) {
         Modal.warning({
           title: '任务结束',
           content: (
             <div>
               <div>{summary}</div>
+              {skipLine && (
+                <div style={{ marginTop: 8, color: 'var(--c-ink-soft)' }}>
+                  {skipLine}
+                </div>
+              )}
               {hardError && (
                 <div style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>
                   {res.error}
@@ -537,6 +546,18 @@ export function App() {
                   {vocab.failHintPrefix}<code>{res.failHint}</code>
                 </div>
               )}
+            </div>
+          ),
+        });
+      } else if (skipLine) {
+        Modal.success({
+          title: '任务结束',
+          content: (
+            <div>
+              <div>{summary}</div>
+              <div style={{ marginTop: 8, color: 'var(--c-ink-soft)' }}>
+                {skipLine}
+              </div>
             </div>
           ),
         });
