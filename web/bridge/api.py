@@ -1455,6 +1455,7 @@ class Api:
         cfg = fu.load_config()
         new_url = fu.NEW_CHAPTER_URL_TPL.format(book_id=book_id)
         total = len(parsed)
+        is_draft_mode = (mode == "draft")
 
         async with fu.async_playwright() as p:
             browser, context = await fu.create_context(
@@ -1468,13 +1469,42 @@ class Api:
                     return {"ok": False,
                             "error": f"无法进入编辑器（{e}），请检查 Book ID 和登录状态"}
 
+                # 上传前过滤：平台上（存草稿还要加草稿箱）已有的章不再重发。
+                # 判定在核心（filter_already_uploaded），CLI / GUI 是同一份。
+                # 取不到平台现状就**中止**——当成「什么都没有」全发一遍，
+                # 等于重跑一次多出一整套重复章节，而新建章只能追加到卷尾。
+                try:
+                    parsed, schedule, skipped, _keep = (
+                        await fu.filter_already_uploaded(
+                            book_id, parsed, is_draft=is_draft_mode,
+                            schedule=schedule))
+                except fu.SnapshotUnavailable as e:
+                    return {"ok": False,
+                            "error": f"无法确认哪些章已经在平台上，"
+                                     f"已中止（不重发是硬约束）：{e}"}
+                skip_line = ""
+                if skipped:
+                    skip_line = fu.skipped_existing_message(
+                        skipped, is_draft=is_draft_mode)
+                    if skip_line:
+                        self._log(skip_line)
+                    self._log(f"这一批：本地 {total} 章，"
+                              f"需上传 {len(parsed)} 章")
+                if not parsed:
+                    return {"ok": True, "success": 0, "failed": 0,
+                            "total": total, "skippedExisting": len(skipped),
+                            "skipLine": skip_line or fu.NOTHING_TO_UPLOAD,
+                            "summary": fu.NOTHING_TO_UPLOAD,
+                            "failList": [], "failHint": ""}
+                total = len(parsed)
+
                 def progress_cb(done, tot):
                     self.bus.push("progress", scope="batch",
                                   done=done, total=tot)
 
                 success, failed, fail_list = await fu.run_creation_batch(
                     page, parsed, new_url, book_id=book_id,
-                    schedule=schedule, is_draft=(mode == "draft"),
+                    schedule=schedule, is_draft=is_draft_mode,
                     use_ai=bool(params.get("useAi")),
                     max_retries=cfg.get("max_retries", 2),
                     delay=cfg.get("delay_between_chapters", 3),
@@ -1504,6 +1534,10 @@ class Api:
                     "success": success,
                     "failed": failed,
                     "total": total,
+                    # 平台已有而跳过的章数：前端据此在完成提示里说清
+                    # 「确认框说 N 章、实际发 M 章」的差额是哪来的。
+                    "skippedExisting": len(skipped),
+                    "skipLine": skip_line,
                     "summary": summary,
                     "failList": _jsonable(fail_list),
                     "failHint": fu.compress_chapter_nums(

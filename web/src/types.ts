@@ -310,6 +310,10 @@ export interface RunResult {
   summary?: string;
   failList?: [string, string][];
   failHint?: string;
+  /** 平台/草稿箱里已有、上传前被跳过的章数。 */
+  skippedExisting?: number;
+  /** 「跳过 N 章」那句话（核心 skipped_existing_message）。没跳过时为空串。 */
+  skipLine?: string;
 }
 
 export type Mode = 'schedule' | 'publish' | 'draft' | 'volume' | 'edit' | 'reschedule';
